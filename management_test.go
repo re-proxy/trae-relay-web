@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -356,5 +357,81 @@ func TestAccountRoutingChangesDuringTraffic(t *testing.T) {
 	a.mu.Unlock()
 	if w = request(a, "POST", "/admin/account", M{"id": "first", "action": "delete"}, "", cookie); w.Code != 200 {
 		t.Fatalf("idle delete refused: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestModelProbeGeneratesMinimalReply(t *testing.T) {
+	a := testApp(t)
+	seed(t, a)
+	cookie := adminCookie(t, a)
+	var upstream M
+	fixture(t, a, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&upstream)
+		fmt.Fprint(w, "event: output\ndata: {\"content\":\"OK\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n")
+	})
+	w := request(a, "POST", "/admin/model/test", M{"id": "test-model"}, "", cookie)
+	var out M
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 || out["ok"] != true || !strings.Contains(str(out, "reply"), "OK") || number(out, "latency_ms", -1) < 0 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if str(out, "account") != "Personal" || str(out, "model") != "test-model" {
+		t.Fatalf("identity missing: %s", w.Body.String())
+	}
+	// The probe is a real minimal turn: one user message and the resolved catalog id.
+	if str(upstream, "config_name") != "test-model" || len(list(upstream["messages"])) != 1 {
+		t.Fatalf("unexpected upstream body: %v", upstream)
+	}
+	if w = request(a, "POST", "/admin/model/test", M{"id": ""}, "", cookie); w.Code != 400 {
+		t.Fatalf("empty id accepted: %d", w.Code)
+	}
+}
+
+func TestModelProbeReportsFailureAndFailsOver(t *testing.T) {
+	a := testAppConfig(t, Config{})
+	addAccount(t, a, "primary", nil, poolModels("test-model"))
+	addAccount(t, a, "secondary", nil, poolModels("test-model"))
+	cookie := adminCookie(t, a)
+	fixture(t, a, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Cloud-IDE-JWT TOKEN_primary" {
+			fmt.Fprint(w, "event: error\ndata: {\"code\":1005,\"message\":\"no quota left\"}\n\n")
+			return
+		}
+		fmt.Fprint(w, "event: output\ndata: {\"content\":\"OK\"}\n\nevent: done\ndata: {}\n\n")
+	})
+	w := request(a, "POST", "/admin/model/test", M{"id": "test-model"}, "", cookie)
+	var out M
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if out["ok"] != true || str(out, "account") != "secondary" {
+		t.Fatalf("probe did not fail over: %s", w.Body.String())
+	}
+	if acc, _ := a.store.find("primary"); !acc.Exhausted {
+		t.Fatalf("probe did not record the drained account: %+v", acc)
+	}
+
+	// A pool that only has the drained account reports the upstream reason.
+	b := testApp(t)
+	seed(t, b)
+	cookie = adminCookie(t, b)
+	fixture(t, b, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "event: error\ndata: {\"code\":1005,\"message\":\"no quota left\"}\n\n")
+	})
+	w = request(b, "POST", "/admin/model/test", M{"id": "test-model"}, "", cookie)
+	out = M{}
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 || out["ok"] != false || str(out, "error") != "upstream_insufficient_quota" || !strings.Contains(str(out, "message"), "no quota") {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestModelProbeUnknownModel(t *testing.T) {
+	a := testApp(t)
+	seed(t, a)
+	cookie := adminCookie(t, a)
+	w := request(a, "POST", "/admin/model/test", M{"id": "missing-model"}, "", cookie)
+	var out M
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 || out["ok"] != false || str(out, "error") != "model_not_available" {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 }

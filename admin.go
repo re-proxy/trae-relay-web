@@ -307,6 +307,8 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, M{"ok": true})
+	case r.URL.Path == "/admin/model/test" && r.Method == "POST":
+		a.probeModelAPI(w, r)
 	case r.URL.Path == "/admin/models/refresh" && r.Method == "POST":
 		acc, ok := a.store.active()
 		if !ok {

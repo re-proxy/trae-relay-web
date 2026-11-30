@@ -536,11 +536,12 @@ func parseStops(raw any) ([]string, error) {
 }
 
 // resolveModel maps the requested name to one account's catalog entry and
-// applies the per-request Max toggle.
-func (a *App) resolveModel(models []Model, requested string, request M) (Model, ModelSetting, bool) {
+// applies the per-request Max toggle. Disabled models stay hidden from clients,
+// but the console may probe one before enabling it.
+func (a *App) resolveModel(models []Model, requested string, request M, allowDisabled bool) (Model, ModelSetting, bool) {
 	for _, m := range models {
 		setting := a.store.setting(m.ID)
-		if setting.Disabled {
+		if setting.Disabled && !allowDisabled {
 			continue
 		}
 		if !strings.EqualFold(m.ID, requested) && !(setting.Alias != "" && strings.EqualFold(setting.Alias, requested)) {
@@ -567,11 +568,15 @@ type preparedRequest struct {
 // upstream payload and refreshes the credential. The second result reports a
 // request-level rejection that another account would reject as well.
 func (a *App) prepare(ctx context.Context, acc Account, request M, messages, tools []M, effort string) (preparedRequest, bool, error) {
+	return a.prepareModel(ctx, acc, request, messages, tools, effort, false)
+}
+
+func (a *App) prepareModel(ctx context.Context, acc Account, request M, messages, tools []M, effort string, allowDisabled bool) (preparedRequest, bool, error) {
 	models, e := a.getModels(ctx, acc, false)
 	if e != nil {
 		return preparedRequest{}, false, errors.New("model_catalog_unavailable")
 	}
-	model, setting, ok := a.resolveModel(models, str(request, "model"), request)
+	model, setting, ok := a.resolveModel(models, str(request, "model"), request, allowDisabled)
 	if !ok {
 		return preparedRequest{}, false, errors.New("model_not_available")
 	}

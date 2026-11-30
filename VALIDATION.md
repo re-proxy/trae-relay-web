@@ -292,3 +292,20 @@ Responses 会话缓存改为按响应 id 保存（不再拼账号 id），多账
 新增 `TestAccountRoutingChangesDuringTraffic`（进行中停用生效、删除被拒绝、状态暴露负载、空闲后删除成功），并在优先级测试中补 `top` 断言。完整套件 **60 项**，`go test -race ./...`、`gofmt -l .`、`go vet ./...`、`node --check web/app.js` 均通过；无头浏览器渲染确认调度面板、徽标、优先级控件与折叠操作区正常，无控制台错误。
 
 未验证边界：折叠区与确认弹窗只经过无头 DOM 检查，未在真实触屏/窄屏设备上手动点验；窄屏布局沿用既有媒体查询。
+
+## 模型可用性自检（2026-11-30）
+
+模型页每行新增「测试」：用一条固定的最小提示 `Reply with the single word OK.` 走正常账号池与模型解析发一次真实生成，确认模型能产出内容，而不只是目录里存在。
+
+- 接口 `POST /admin/model/test`（管理 Cookie、JSON、同源），请求 `{"id":"上游模型 ID"}`；始终返回 200，用 `ok` 表示结果，附带 `latency_ms`、`account`、`reply`（截断 80 字节）、`finish`、`usage`；失败返回 `error`/`code`/`status`/`message`。
+- 与真实流量同规则：失败会记录「上次上游失败」，额度/鉴权失败标记账号，限流冷却 30 秒，并在池内改投下一个账号；因此自检也可作为账号池探针。提示词不经过客户端 API，不写入使用记录。
+- 允许测试已停用的模型（便于先验证再启用）；未知模型返回 `model_not_available`。同时最多 2 个自检（超出返回 `429 probe_busy`），整体 45 秒超时。
+- 控制台在行内显示「可用 · N ms」或「不可用 · 上游 code」，悬停显示接管账号与回复片段/上游错误；结果在轮询重绘后保留，退出登录清空。
+
+新增 3 项测试，完整套件 **63 项**，`go test -race ./...`、`gofmt -l .`、`go vet ./...`、`node --check web/app.js` 通过：
+
+- `TestModelProbeGeneratesMinimalReply`：真实上游请求体只含一条用户消息且 `config_name` 为所选模型，返回回复、耗时与接管账号；空 ID 被拒绝。
+- `TestModelProbeReportsFailureAndFailsOver`：首个账号额度失败时自检改投第二个账号成功并标记第一个账号；只有失败账号时返回 `ok:false`、`code=upstream_insufficient_quota` 与上游原文。
+- `TestModelProbeUnknownModel`：目录中不存在的模型返回 `ok:false`、`error=model_not_available`。
+
+未验证边界：自检仍会消耗真实额度，尚未在真实账号上测量单次消耗；`reply` 与 `usage` 由上游返回，夹具覆盖不代表所有模型的实际首字延迟。

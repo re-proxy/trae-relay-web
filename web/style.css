@@ -108,6 +108,8 @@ code{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;fo
 .modeSwitch button.on{background:var(--lime);color:var(--lime-ink);font-weight:650}
 .modeSwitch button.on:hover{background:#c6ff88}
 .accountCard.off{opacity:.72}
+.probe{font-size:10px;color:var(--lime);white-space:nowrap}
+.probe.bad{color:var(--bad)}
 .priorityBar{display:flex;align-items:center;gap:6px;margin:11px 0 0}
 .priorityIndex{font-size:10.5px;color:#7f8fa3;margin-right:2px}
 .priorityBar button{padding:3px 8px;font-size:11px;background:#18232f}

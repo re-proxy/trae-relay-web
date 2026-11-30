@@ -29,7 +29,7 @@ function link(text,path){const a=el('a',text);a.href=path;a.onclick=go;return a;
 
 function go(event){const a=event.currentTarget;if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();if(a.pathname===location.pathname){render();return;}history.pushState({},'',a.pathname);render();}
 
-function showLogin(){sessionVersion++;poller.stop();lastBalanceAttempt=0;statePollError='';balancePollError='';modelDrafts.clear();modelExpanded.clear();modelView.intelligence=null;accountMore.clear();S=null;attempt='';authorization=null;pinnedKey='';const p=$('password'),c=$('callback');if(p)p.value='';if(c)c.value='';render();}
+function showLogin(){sessionVersion++;poller.stop();lastBalanceAttempt=0;statePollError='';balancePollError='';modelDrafts.clear();modelProbes.clear();modelExpanded.clear();modelView.intelligence=null;accountMore.clear();S=null;attempt='';authorization=null;pinnedKey='';const p=$('password'),c=$('callback');if(p)p.value='';if(c)c.value='';render();}
 async function refresh(){const version=sessionVersion;const next=await api('state');if(version!==sessionVersion)return;S=next;lastStateUpdate=Date.now();statePollError='';render();if(!document.hidden)poller.start();}
 
 /* ---------- automatic refresh ---------- */
@@ -229,6 +229,7 @@ box.append(form);return box;
 
 /* ---------- models ---------- */
 const modelDrafts=new Map();
+const modelProbes=new Map();
 const modelView={q:'',filter:'all',intelligence:null,indexVersion:null};
 const modelExpanded=new Set();
 function rateText(v){return typeof v==='number'&&Number.isFinite(v)&&v>=0?v.toLocaleString(undefined,{maximumFractionDigits:6})+'×':null;}
@@ -430,7 +431,28 @@ await refresh();
 save.disabled=!initialDirty;
 const editor=el('div',undefined,'mEditor');editor.id='model-editor-'+encodeURIComponent(m.id);editor.hidden=!modelExpanded.has(m.id);editor.append(fields,maxLabel);
 const expand=el('button',editor.hidden?'匹配与偏好 ▾':'收起 ▴');expand.type='button';expand.setAttribute('aria-label',m.display_name+' 匹配与偏好');expand.setAttribute('aria-controls',editor.id);expand.setAttribute('aria-expanded',String(!editor.hidden));expand.onclick=()=>{editor.hidden=!editor.hidden;if(editor.hidden)modelExpanded.delete(m.id);else modelExpanded.add(m.id);expand.textContent=editor.hidden?'匹配与偏好 ▾':'收起 ▴';expand.setAttribute('aria-expanded',String(!editor.hidden));};
-bottom.append(toggle,hint,save,expand);
+const savedProbe=modelProbes.get(m.id);
+const probe=el('span',savedProbe?savedProbe.text:'','probe'+(savedProbe&&!savedProbe.ok?' bad':''));
+if(savedProbe&&savedProbe.detail)probe.title=savedProbe.detail;
+const test=el('button','测试','ghost');
+test.type='button';
+test.title='发送一条最小的真实请求确认模型可用（会消耗少量积分）';
+test.onclick=()=>action(async()=>{
+test.disabled=true;
+const previous=probe.textContent;
+probe.textContent='测试中…';probe.className='probe';
+try{
+const r=await api('model/test',{id:m.id});
+const ok=r.ok===true,code=r.code||r.error||'probe_failed';
+const detail=ok?[r.account?'账号 '+r.account:'',r.reply||''].filter(Boolean).join(' · '):[r.message||'',r.account?'账号 '+r.account:''].filter(Boolean).join(' · ');
+const state={ok,text:ok?'可用 · '+fmt(r.latency_ms)+' ms':'不可用 · '+code,detail};
+modelProbes.set(m.id,state);
+probe.textContent=state.text;probe.className='probe'+(ok?'':' bad');probe.title=detail;
+notice(ok?'模型可用：'+m.display_name+'（'+fmt(r.latency_ms)+' ms）':'模型不可用：'+code);
+}catch(error){probe.textContent=previous;throw error;}
+finally{test.disabled=false;}
+});
+bottom.append(toggle,hint,probe,test,save,expand);
 
 const touch=()=>{
 const [taskAgentName,taskModelName]=selectedTaskMapping();
