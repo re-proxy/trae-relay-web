@@ -337,6 +337,33 @@ func (s *Store) clearExhausted(id string) (bool, error) {
 	return false, nil
 }
 
+// moveAccountToTop puts one account first in the failover priority order.
+func (s *Store) moveAccountToTop(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index := -1
+	for i := range s.state.Accounts {
+		if s.state.Accounts[i].ID == id {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return false, nil
+	}
+	if index == 0 {
+		return true, nil
+	}
+	accounts := s.state.Accounts
+	moved := accounts[index]
+	out := make([]Account, 0, len(accounts))
+	out = append(out, moved)
+	out = append(out, accounts[:index]...)
+	out = append(out, accounts[index+1:]...)
+	s.state.Accounts = out
+	return true, s.saveLocked()
+}
+
 // moveAccount shifts one account inside the priority order used by the
 // exhaust-then-next mode and reports whether it was found.
 func (s *Store) moveAccount(id string, delta int) (bool, error) {

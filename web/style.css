@@ -89,15 +89,37 @@ code{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;fo
 .accountCard .actions button.icon{padding:6px 9px;font-size:12px}
 .accountBadges{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap}
 
-/* pool mode */
-.modePanel{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;border:1px solid var(--line-soft);border-radius:10px;background:#0f1821;padding:14px 16px;margin-bottom:18px}
-.modePanel h2{margin:0 0 4px;font-size:13px;font-weight:600;letter-spacing:-.2px}
-.modePanel p{margin:0;font-size:11.5px;line-height:1.65;color:var(--dim);max-width:64ch}
+/* dispatch panel and sections */
+.panel{border:1px solid var(--line-soft);border-radius:12px;background:#0f1821;padding:16px 18px;margin-bottom:20px}
+.panelHead{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.panelHead h2{margin:0;font-size:14px;font-weight:600;letter-spacing:-.2px}
+.panelHint{margin:6px 0 0;font-size:11.5px;line-height:1.65;color:var(--dim);max-width:62ch}
+.dispatchStats{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:12px;margin:14px 0 0;padding-top:13px;border-top:1px solid var(--line-soft)}
+.dispatchStats dt{font-size:10.5px;color:#7f8fa3}
+.dispatchStats dd{margin:3px 0 0;font-size:14px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.panelNote{margin:12px 0 0;font-size:11px;line-height:1.6;color:#d3ad7b}
+.sectionBlock{margin-top:2px}
+.sectionHead{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0 0 12px}
+.sectionHead h2{margin:0;font-size:14px;font-weight:600;letter-spacing:-.2px}
+.sectionMeta{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
 .modeSwitch{display:inline-flex;flex:none;border:1px solid #354352;border-radius:8px;overflow:hidden}
 .modeSwitch button{border:0;border-radius:0;background:#131d28;padding:8px 14px}
 .modeSwitch button+button{border-left:1px solid #354352}
 .modeSwitch button.on{background:var(--lime);color:var(--lime-ink);font-weight:650}
 .modeSwitch button.on:hover{background:#c6ff88}
+.accountCard.off{opacity:.72}
+.priorityBar{display:flex;align-items:center;gap:6px;margin:11px 0 0}
+.priorityIndex{font-size:10.5px;color:#7f8fa3;margin-right:2px}
+.priorityBar button{padding:3px 8px;font-size:11px;background:#18232f}
+.cardActions{display:flex;gap:7px;flex-wrap:wrap;margin-top:12px}
+.cardActions button{padding:6px 10px}
+.moreActions{padding-top:10px;margin-top:10px;border-top:1px dashed var(--line-soft)}
+button.ghost{background:transparent;border-color:transparent;color:var(--dim)}
+button.ghost:hover{background:#18232f;border-color:#31404f;color:var(--text)}
+.failureLine{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin:0 0 4px;font-size:11px;color:#c9a27d}
+.failureLine span{color:#8b9aad}
+.failureLine code{font-size:11px;color:#d8b58c}
+.failureLine small{color:#7f8fa3}
 
 /* add-account panel */
 .authPanel{border:1px dashed #4d6b3c;border-radius:12px;background:#b7ff680a;padding:22px;margin-top:18px}
@@ -239,9 +261,11 @@ main{padding:26px 20px 0;max-width:none}
 .loginCard h1{font-size:21px}
 }
 @media(max-width:560px){
-.modePanel{align-items:flex-start;flex-direction:column}
+.panel{padding:14px}
+.panelHead{align-items:stretch;flex-direction:column;gap:10px}
 .modeSwitch{width:100%}
 .modeSwitch button{flex:1;justify-content:center}
+.dispatchStats{grid-template-columns:1fr 1fr;gap:10px}
 .top{padding:0 16px}
 .brandText em{display:none}
 #notice{top:120px}

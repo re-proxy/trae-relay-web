@@ -92,6 +92,10 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 				cooling[id] = until
 			}
 		}
+		busy := map[string]int{}
+		for id, n := range a.busy {
+			busy[id] = n
+		}
 		a.mu.Unlock()
 		a.store.mu.Lock()
 		accounts := []M{}
@@ -103,6 +107,7 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 			if until, ok := cooling[acc.ID]; ok {
 				entry["cooling_until"] = until.UTC()
 			}
+			entry["busy"] = busy[acc.ID]
 			accounts = append(accounts, entry)
 		}
 		settings := map[string]ModelSetting{}
@@ -131,7 +136,7 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 		if efficiencyEnabled {
 			efficiency = a.efficiency(models, settings, benchmarks, time.Now())
 		}
-		writeJSON(w, 200, M{"accounts": accounts, "account_mode": mode, "models": models, "settings": settings, "efficiency_enabled": efficiencyEnabled, "efficiency": efficiency, "usage": usage, "keys": keys, "in_flight": inflight, "api_key_suffix": suffix(a.store.apiKey()), "version": "0.1.0", "checkin_enabled": a.cfg.CheckinEnabled, "checkin_at": fmt.Sprintf("%02d:%02d", a.cfg.CheckinHour, a.cfg.CheckinMinute)})
+		writeJSON(w, 200, M{"accounts": accounts, "account_mode": mode, "models": models, "settings": settings, "efficiency_enabled": efficiencyEnabled, "efficiency": efficiency, "usage": usage, "keys": keys, "in_flight": inflight, "api_key_suffix": suffix(a.store.apiKey()), "version": "0.1.0", "max_concurrent": a.cfg.Concurrency, "checkin_enabled": a.cfg.CheckinEnabled, "checkin_at": fmt.Sprintf("%02d:%02d", a.cfg.CheckinHour, a.cfg.CheckinMinute)})
 	case r.URL.Path == "/admin/account-mode" && r.Method == "POST":
 		var b struct {
 			Mode string `json:"mode"`
@@ -213,12 +218,18 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 		// Priority and recovery touch no credentials, so they stay available while
 		// requests are in flight.
 		switch b.Action {
-		case "move":
-			if b.Delta != 1 && b.Delta != -1 {
+		case "move", "top":
+			if b.Action == "move" && b.Delta != 1 && b.Delta != -1 {
 				fail(w, 400, "invalid_delta")
 				return
 			}
-			ok, e := a.store.moveAccount(b.ID, b.Delta)
+			var ok bool
+			var e error
+			if b.Action == "top" {
+				ok, e = a.store.moveAccountToTop(b.ID)
+			} else {
+				ok, e = a.store.moveAccount(b.ID, b.Delta)
+			}
 			if e != nil {
 				fail(w, 500, "storage_write_failed")
 				return
@@ -242,10 +253,17 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, M{"ok": true})
 			return
 		}
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		for _, v := range a.busy {
-			if v > 0 {
+		// Deleting credentials that a running request still uses would break that
+		// request; enable/disable/rename only steer new picks, so they stay
+		// available while traffic is flowing.
+		if b.Action == "delete" {
+			a.mu.Lock()
+			busy := 0
+			for _, v := range a.busy {
+				busy += v
+			}
+			a.mu.Unlock()
+			if busy > 0 {
 				fail(w, 409, "requests_in_flight")
 				return
 			}

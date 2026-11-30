@@ -266,6 +266,10 @@ func TestAccountModePriorityAndRecoveryControls(t *testing.T) {
 	if w = request(a, "POST", "/admin/account", M{"id": "second", "action": "move", "delta": 5}, "", cookie); w.Code != 400 {
 		t.Fatalf("accepted invalid delta: %s", w.Body.String())
 	}
+	w = request(a, "POST", "/admin/account", M{"id": "first", "action": "top"}, "", cookie)
+	if w.Code != 200 || a.store.all()[0].ID != "first" {
+		t.Fatalf("jump to front failed: %d %s", w.Code, w.Body.String())
+	}
 	// A marked account can re-enter the pool without waiting for a balance query.
 	if ok, e := a.store.markExhausted("second", "quota_exhausted"); e != nil || !ok {
 		t.Fatal(e)
@@ -311,5 +315,46 @@ func TestPositiveBalanceClearsExhaustion(t *testing.T) {
 	}
 	if acc, _ := a.store.find("acc"); acc.Exhausted || acc.ExhaustReason != "" {
 		t.Fatalf("positive balance did not clear the mark: %+v", acc)
+	}
+}
+
+func TestAccountRoutingChangesDuringTraffic(t *testing.T) {
+	a := testApp(t)
+	addAccount(t, a, "first", nil, poolModels("m1"))
+	addAccount(t, a, "second", nil, poolModels("m1"))
+	cookie := adminCookie(t, a)
+	a.mu.Lock()
+	a.busy["first"] = 1
+	a.mu.Unlock()
+	// Steering new picks stays available while a request is running.
+	w := request(a, "POST", "/admin/account", M{"id": "second", "action": "disable"}, "", cookie)
+	if w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if acc, _ := a.store.find("second"); acc.Enabled {
+		t.Fatal("disable not applied mid-flight")
+	}
+	// Deleting credentials a running request still uses is refused.
+	if w = request(a, "POST", "/admin/account", M{"id": "first", "action": "delete"}, "", cookie); w.Code != 409 {
+		t.Fatalf("delete during traffic: %d %s", w.Code, w.Body.String())
+	}
+	w = request(a, "GET", "/admin/state", nil, "", cookie)
+	var state M
+	_ = json.Unmarshal(w.Body.Bytes(), &state)
+	busy := 0.0
+	for _, raw := range list(state["accounts"]) {
+		item := obj(raw)
+		if str(item, "id") == "first" {
+			busy = number(item, "busy", 0)
+		}
+	}
+	if busy != 1 || number(state, "max_concurrent", 0) != 2 {
+		t.Fatalf("state did not expose load: %s", w.Body.String())
+	}
+	a.mu.Lock()
+	delete(a.busy, "first")
+	a.mu.Unlock()
+	if w = request(a, "POST", "/admin/account", M{"id": "first", "action": "delete"}, "", cookie); w.Code != 200 {
+		t.Fatalf("idle delete refused: %d %s", w.Code, w.Body.String())
 	}
 }

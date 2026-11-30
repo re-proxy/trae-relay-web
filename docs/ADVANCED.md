@@ -131,13 +131,17 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o relay-linux-amd64 .
 | --- | --- | --- |
 | `/admin/account/check` | `{"id":"账号 ID"}` | 身份 + 实时目录检查，不发送生成请求 |
 | `/admin/account/balance` | `{"id":"账号 ID"}` | 查询个人积分 / 企业套餐额度 |
+| `/admin/account-mode` | `{"mode":"failover"}` | 切换账号池策略；`balance` 为负载均衡 |
+| `/admin/account` | `{"id":"账号 ID","action":"move","delta":-1}` | 调整优先级；`top` 置顶，`recover` 清除耗尽标记；`enable` / `disable` / `rename` / `delete` 管理账号 |
 | `/admin/key` | `{"action":"create","name":"工作站"}` | 创建独立 Key，响应仅此时带完整密钥 |
 | `/admin/key` | `{"action":"disable","id":"密钥 ID"}` | 另支持 enable、delete；rename 还需 name |
 
-诊断接口以 `ok` 字段标识查询是否成功，并附检查时间。HTTP 200 本身不表示账号验证成功。余额与诊断结果保存在加密状态中。个人余额移植自原项目 `ide_user_ent_usage`：优先 usage_summary，其次积分事件，最后有效权益包；企业只显示官方 plan_attribute 套餐额度，不推算剩余金额。未使用真实账号实测。
+诊断接口以 `ok` 字段标识查询是否成功，并附检查时间。HTTP 200 本身不表示账号验证成功。余额与诊断结果保存在加密状态中。
+
+账号的启用/停用/重命名只影响后续选择，因此在有请求进行中时也立即生效；删除会移除凭据，所以池内仍有进行中请求时返回 `409 requests_in_flight`，管理页对应按钮置灰并说明原因。`/admin/state` 额外返回 `account_mode`、每账号 `busy`、`cooling_until`、`exhausted` 与 `last_failure`，供控制台展示调度状态与失败原因。个人余额移植自原项目 `ide_user_ent_usage`：优先 usage_summary，其次积分事件，最后有效权益包；企业只显示官方 plan_attribute 套餐额度，不推算剩余金额。未使用真实账号实测。
 
 ## Web UI 定时刷新
 
 管理会话下的 `POST /admin/balance/refresh` 复用 `/v1/balance` 的缓存、刷新门和并发限制；仍需管理 Cookie、JSON 请求和同源 Origin，普通 API Key 不具备管理权限。用于可见页面的余额自动查询，响应语义与池余额 API 相同。
 
-前端单一轮询循环：状态间隔 15 秒，余额约 60 秒，慢请求顺延且不重叠；单轮超时 45 秒。隐藏页面/退出登录取消请求，恢复可见或网络恢复后立即刷新。取消的余额查询不会用失败结果覆盖此前状态。生产部署无 Node 依赖；开发时可用 `node --test scripts/auto-refresh.test.cjs` 检查轮询调度。
+前端单一轮询循环：状态间隔 15 秒，余额约 60 秒，慢请求顺延且不重叠；单轮超时 45 秒。重绘只在当前页面数据变化且没有待编辑内容时发生，并保持滚动位置；切换页面才回到顶部。隐藏页面/退出登录取消请求，恢复可见或网络恢复后立即刷新。取消的余额查询不会用失败结果覆盖此前状态。生产部署无 Node 依赖；开发时可用 `node --test scripts/auto-refresh.test.cjs` 检查轮询调度。
