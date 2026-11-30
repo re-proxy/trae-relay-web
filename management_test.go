@@ -228,3 +228,88 @@ func TestAdminPasswordOnlyRequiresNonEmpty(t *testing.T) {
 		t.Fatal("empty admin password must be rejected")
 	}
 }
+
+func TestAccountModePriorityAndRecoveryControls(t *testing.T) {
+	a := testApp(t)
+	addAccount(t, a, "first", nil, poolModels("m1"))
+	addAccount(t, a, "second", nil, poolModels("m1"))
+	cookie := adminCookie(t, a)
+	w := request(a, "GET", "/admin/state", nil, "", cookie)
+	var state M
+	_ = json.Unmarshal(w.Body.Bytes(), &state)
+	if state["account_mode"] != AccountModeFailover || len(list(state["accounts"])) != 2 {
+		t.Fatalf("state did not report the pool: %s", w.Body.String())
+	}
+	w = request(a, "POST", "/admin/account-mode", M{"mode": AccountModeBalance}, "", cookie)
+	if w.Code != 200 || a.poolMode() != AccountModeBalance {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if w = request(a, "POST", "/admin/account-mode", M{"mode": "round_robin"}, "", cookie); w.Code != 400 {
+		t.Fatalf("accepted invalid mode: %s", w.Body.String())
+	}
+	// Enabling one account no longer disables the others.
+	w = request(a, "POST", "/admin/account", M{"id": "first", "action": "enable"}, "", cookie)
+	enabled := 0
+	for _, acc := range a.store.all() {
+		if acc.Enabled {
+			enabled++
+		}
+	}
+	if w.Code != 200 || enabled != 2 {
+		t.Fatalf("%d enabled=%d %s", w.Code, enabled, w.Body.String())
+	}
+	// Priority is the saved account order.
+	w = request(a, "POST", "/admin/account", M{"id": "second", "action": "move", "delta": -1}, "", cookie)
+	if w.Code != 200 || a.store.all()[0].ID != "second" {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if w = request(a, "POST", "/admin/account", M{"id": "second", "action": "move", "delta": 5}, "", cookie); w.Code != 400 {
+		t.Fatalf("accepted invalid delta: %s", w.Body.String())
+	}
+	// A marked account can re-enter the pool without waiting for a balance query.
+	if ok, e := a.store.markExhausted("second", "quota_exhausted"); e != nil || !ok {
+		t.Fatal(e)
+	}
+	w = request(a, "POST", "/admin/account", M{"id": "second", "action": "recover"}, "", cookie)
+	recovered, _ := a.store.find("second")
+	if w.Code != 200 || recovered.Exhausted || recovered.ExhaustReason != "" || recovered.ExhaustedAt != 0 {
+		t.Fatalf("%d %+v %s", w.Code, recovered, w.Body.String())
+	}
+	if w = request(a, "POST", "/admin/account", M{"id": "missing", "action": "recover"}, "", cookie); w.Code != 404 {
+		t.Fatalf("%s", w.Body.String())
+	}
+	// The state payload exposes the mark so the console can show it.
+	if ok, e := a.store.markExhausted("first", "auth_failed"); e != nil || !ok {
+		t.Fatal(e)
+	}
+	w = request(a, "GET", "/admin/state", nil, "", cookie)
+	_ = json.Unmarshal(w.Body.Bytes(), &state)
+	marked := false
+	for _, raw := range list(state["accounts"]) {
+		item := obj(raw)
+		if str(item, "id") == "first" && item["exhausted"] == true && str(item, "exhaust_reason") == "auth_failed" {
+			marked = true
+		}
+	}
+	if !marked {
+		t.Fatalf("state hid the exhaustion: %s", w.Body.String())
+	}
+}
+
+func TestPositiveBalanceClearsExhaustion(t *testing.T) {
+	a := testApp(t)
+	seed(t, a)
+	cookie := adminCookie(t, a)
+	if ok, e := a.store.markExhausted("acc", "quota_exhausted"); e != nil || !ok {
+		t.Fatal(e)
+	}
+	fixture(t, a, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, M{"data": M{"credits_remain_info": M{"available_amount": "5"}}})
+	})
+	if w := request(a, "POST", "/admin/balance/refresh", M{}, "", cookie); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if acc, _ := a.store.find("acc"); acc.Exhausted || acc.ExhaustReason != "" {
+		t.Fatalf("positive balance did not clear the mark: %+v", acc)
+	}
+}

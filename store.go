@@ -35,6 +35,12 @@ type Account struct {
 	CheckinResult int    `json:"checkin_result,omitempty"`
 	CheckinAt     int64  `json:"checkin_retry_at,omitempty"`
 	CheckinOff    bool   `json:"checkin_off,omitempty"`
+	// Exhausted marks an account whose upstream credits or credentials ran out.
+	// The pool still keeps it as a last resort so the client sees the account's
+	// own error instead of an opaque pool failure.
+	Exhausted     bool   `json:"exhausted,omitempty"`
+	ExhaustReason string `json:"exhaust_reason,omitempty"`
+	ExhaustedAt   int64  `json:"exhausted_at,omitempty"`
 }
 type APIKey struct {
 	ID      string    `json:"id"`
@@ -67,6 +73,7 @@ type State struct {
 	Models            map[string]ModelSetting `json:"models"`
 	Usage             []Usage                 `json:"usage"`
 	EfficiencyEnabled bool                    `json:"efficiency_enabled,omitempty"`
+	AccountMode       string                  `json:"account_mode,omitempty"`
 }
 type Store struct {
 	mu    sync.Mutex
@@ -187,15 +194,26 @@ func (s *Store) record(u Usage) error {
 	}
 	return s.saveLocked()
 }
+
+// active returns the primary enabled account, preferring one that is not marked
+// exhausted so catalog refreshes keep using a working credential.
 func (s *Store) active() (Account, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var fallback Account
+	found := false
 	for _, a := range s.state.Accounts {
-		if a.Enabled {
+		if !a.Enabled {
+			continue
+		}
+		if !a.Exhausted {
 			return a, true
 		}
+		if !found {
+			fallback, found = a, true
+		}
 	}
-	return Account{}, false
+	return fallback, found
 }
 
 // all returns a copy of every saved account.
@@ -258,6 +276,103 @@ func (s *Store) enabled() ([]Account, bool) {
 		}
 	}
 	return out, len(out) > 0
+}
+
+// accountMode reports the saved pool strategy; an empty value means the
+// deployment default from RELAY_ACCOUNT_MODE still applies.
+func (s *Store) accountMode() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.AccountMode
+}
+
+func (s *Store) setAccountMode(mode string) error {
+	if mode != AccountModeFailover && mode != AccountModeBalance {
+		return errors.New("invalid_account_mode")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.AccountMode = mode
+	return s.saveLocked()
+}
+
+// markExhausted records why an account cannot serve requests. The pool prefers
+// other accounts afterwards until a balance query or an operator clears it.
+func (s *Store) markExhausted(id, reason string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Accounts {
+		acc := &s.state.Accounts[i]
+		if acc.ID != id {
+			continue
+		}
+		if acc.Exhausted && acc.ExhaustReason == reason {
+			return true, nil
+		}
+		acc.Exhausted = true
+		acc.ExhaustReason = reason
+		acc.ExhaustedAt = time.Now().Unix()
+		return true, s.saveLocked()
+	}
+	return false, nil
+}
+
+// clearExhausted returns an account to the pool; ok reports whether it exists.
+func (s *Store) clearExhausted(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Accounts {
+		acc := &s.state.Accounts[i]
+		if acc.ID != id {
+			continue
+		}
+		if !acc.Exhausted && acc.ExhaustReason == "" && acc.ExhaustedAt == 0 {
+			return true, nil
+		}
+		acc.Exhausted = false
+		acc.ExhaustReason = ""
+		acc.ExhaustedAt = 0
+		return true, s.saveLocked()
+	}
+	return false, nil
+}
+
+// moveAccount shifts one account inside the priority order used by the
+// exhaust-then-next mode and reports whether it was found.
+func (s *Store) moveAccount(id string, delta int) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index := -1
+	for i := range s.state.Accounts {
+		if s.state.Accounts[i].ID == id {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return false, nil
+	}
+	target := index + delta
+	if target < 0 {
+		target = 0
+	}
+	if target >= len(s.state.Accounts) {
+		target = len(s.state.Accounts) - 1
+	}
+	if target == index {
+		return true, nil
+	}
+	accounts := s.state.Accounts
+	moved := accounts[index]
+	rest := make([]Account, 0, len(accounts)-1)
+	rest = append(rest, accounts[:index]...)
+	rest = append(rest, accounts[index+1:]...)
+	out := make([]Account, 0, len(accounts))
+	out = append(out, rest[:target]...)
+	out = append(out, moved)
+	out = append(out, rest[target:]...)
+	s.state.Accounts = out
+	return true, s.saveLocked()
 }
 func (s *Store) apiKey() string { s.mu.Lock(); defer s.mu.Unlock(); return s.state.APIKey }
 func (s *Store) setting(id string) ModelSetting {

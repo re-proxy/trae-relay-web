@@ -43,6 +43,7 @@ type Config struct {
 	QueueTimeout                                                  time.Duration
 	MinInterval                                                   time.Duration
 	SelectByCredits                                               bool
+	AccountMode                                                   string
 	CheckinEnabled                                                bool
 	CheckinHour                                                   int
 	CheckinMinute                                                 int
@@ -101,6 +102,9 @@ func newApp(cfg Config) (*App, error) {
 	}
 	if cfg.MinInterval < 0 || cfg.MinInterval > time.Minute {
 		cfg.MinInterval = 0
+	}
+	if cfg.AccountMode != AccountModeBalance {
+		cfg.AccountMode = AccountModeFailover
 	}
 	tr := &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext, TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 45 * time.Second, MaxIdleConns: 32, MaxIdleConnsPerHost: 8, MaxConnsPerHost: 16, IdleConnTimeout: 90 * time.Second}
 	return &App{cfg: cfg, store: s, client: &http.Client{Transport: tr, Timeout: cfg.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, busy: map[string]int{}, lastUsed: map[string]time.Time{}, models: map[string]cachedModels{}, sessions: map[string]Session{}, logins: map[string]*LoginAttempt{}, adminSessions: map[string]time.Time{}, loginGate: make(chan struct{}, 2), requests: make(chan struct{}, 64), balanceGate: make(chan struct{}, 1), root: context.Background(), benchmarkWake: make(chan struct{}, 1)}, nil
@@ -293,6 +297,10 @@ func main() {
 	if credits != "round_robin" && credits != "credits" {
 		log.Fatal("RELAY_ACCOUNT_SELECT must be round_robin or credits")
 	}
+	mode := env("RELAY_ACCOUNT_MODE", AccountModeFailover)
+	if mode != AccountModeFailover && mode != AccountModeBalance {
+		log.Fatal("RELAY_ACCOUNT_MODE must be failover or balance")
+	}
 	first, _ := strconv.Atoi(env("RELAY_FIRST_EVENT_TIMEOUT_SEC", "120"))
 	if first < 1 || first > 3600 {
 		log.Fatal("RELAY_FIRST_EVENT_TIMEOUT_SEC must be 1..3600")
@@ -306,7 +314,7 @@ func main() {
 	if minute < 0 || minute > 59 {
 		log.Fatal("RELAY_CHECKIN_MINUTE must be 0..59")
 	}
-	cfg := Config{Addr: env("RELAY_LISTEN", "0.0.0.0:"+env("PORT", "8317")), DataDir: env("RELAY_DATA_DIR", "data"), AdminPassword: os.Getenv("RELAY_ADMIN_PASSWORD"), MasterKey: os.Getenv("RELAY_MASTER_KEY"), Version: env("TRAE_IDE_VERSION", "3.4.0"), VersionCode: env("TRAE_IDE_VERSION_CODE", "20260919"), Concurrency: n, Timeout: 180 * time.Second, FirstEvent: time.Duration(first) * time.Second, QueueTimeout: time.Duration(queue) * time.Millisecond, MinInterval: time.Duration(gap) * time.Millisecond, SelectByCredits: credits == "credits", CheckinEnabled: checkin, CheckinHour: hour, CheckinMinute: minute}
+	cfg := Config{Addr: env("RELAY_LISTEN", "0.0.0.0:"+env("PORT", "8317")), DataDir: env("RELAY_DATA_DIR", "data"), AdminPassword: os.Getenv("RELAY_ADMIN_PASSWORD"), MasterKey: os.Getenv("RELAY_MASTER_KEY"), Version: env("TRAE_IDE_VERSION", "3.4.0"), VersionCode: env("TRAE_IDE_VERSION_CODE", "20260919"), Concurrency: n, Timeout: 180 * time.Second, FirstEvent: time.Duration(first) * time.Second, QueueTimeout: time.Duration(queue) * time.Millisecond, MinInterval: time.Duration(gap) * time.Millisecond, SelectByCredits: credits == "credits", AccountMode: mode, CheckinEnabled: checkin, CheckinHour: hour, CheckinMinute: minute}
 	cfg.SecureCookie = env("RELAY_SECURE_COOKIE", "false") == "true"
 	cfg.ArtificialAnalysisKey = strings.TrimSpace(os.Getenv("ARTIFICIAL_ANALYSIS_API_KEY"))
 	if raw := os.Getenv("ARTIFICIAL_ANALYSIS_MODEL_MAP"); raw != "" {

@@ -389,12 +389,20 @@ func upstreamFailure(e error) (int, string, string, string) {
 	status, kind, code, message := 502, "api_error", "upstream_request_failed", "Upstream request failed"
 	var u *UpstreamError
 	if !errors.As(e, &u) {
+		switch e.Error() {
+		case "model_catalog_unavailable":
+			return 502, "api_error", "model_catalog_unavailable", "Model catalog unavailable"
+		case "model_not_available":
+			return 400, "invalid_request_error", "model_not_available", "Model not available"
+		case "account_refresh_failed":
+			return 502, "api_error", "account_refresh_failed", "Account credential refresh failed"
+		}
 		return status, kind, code, message
 	}
 	switch {
-	case u.Code == 1001 || u.Status == 401:
+	case u.Code == 1001 || u.Status == 401 || u.Cause == "upstream_authentication_failed":
 		status, kind, code = 401, "authentication_error", "upstream_authentication_failed"
-	case u.Code == 1005:
+	case u.Code == 1005 || u.Cause == "upstream_insufficient_quota":
 		status, kind, code = 403, "insufficient_quota", "upstream_insufficient_quota"
 	case u.Code == 429 || u.Code == 4008 || u.Code == 4011 || u.Status == 429:
 		status, kind, code = 429, "rate_limit_error", "upstream_rate_limited"
@@ -407,6 +415,109 @@ func upstreamFailure(e error) (int, string, string, string) {
 		message = u.Message
 	}
 	return status, kind, code, message
+}
+
+// exhaustionReason classifies a failure that will not improve by repeating the
+// same account: drained credits or credentials the upstream rejects. Anything
+// else (rate limits, timeouts, bad payloads) keeps the account in rotation.
+func exhaustionReason(e error) string {
+	var u *UpstreamError
+	if !errors.As(e, &u) {
+		return ""
+	}
+	switch {
+	case u.Code == 1005 || u.Cause == "upstream_insufficient_quota":
+		return "quota_exhausted"
+	case u.Code == 1001 || u.Status == 401 || u.Cause == "upstream_authentication_failed":
+		return "auth_failed"
+	}
+	return ""
+}
+
+// parseStops validates the client's stop sequences so a rejection happens
+// before an account slot is reserved.
+func parseStops(raw any) ([]string, error) {
+	switch stop := raw.(type) {
+	case string:
+		if len(stop) > 1024 {
+			return nil, errors.New("invalid_stop")
+		}
+		if stop == "" {
+			return nil, nil
+		}
+		return []string{stop}, nil
+	case []any:
+		out := []string{}
+		for _, v := range stop {
+			s, ok := v.(string)
+			if !ok || s == "" || len(s) > 1024 {
+				return nil, errors.New("invalid_stop")
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	}
+	return nil, nil
+}
+
+// resolveModel maps the requested name to one account's catalog entry and
+// applies the per-request Max toggle.
+func (a *App) resolveModel(models []Model, requested string, request M) (Model, ModelSetting, bool) {
+	for _, m := range models {
+		setting := a.store.setting(m.ID)
+		if setting.Disabled {
+			continue
+		}
+		if !strings.EqualFold(m.ID, requested) && !(setting.Alias != "" && strings.EqualFold(setting.Alias, requested)) {
+			continue
+		}
+		if value, ok := request["is_max_mode"].(float64); ok {
+			setting.Max = value != 0
+		} else if value, ok := request["is_max_mode"].(bool); ok {
+			setting.Max = value
+		}
+		return m, setting, true
+	}
+	return Model{}, ModelSetting{}, false
+}
+
+// preparedRequest is one account's resolved view of a client request.
+type preparedRequest struct {
+	acc   Account
+	model Model
+	body  M
+}
+
+// prepare resolves the client model against one account's catalog, builds the
+// upstream payload and refreshes the credential. The second result reports a
+// request-level rejection that another account would reject as well.
+func (a *App) prepare(ctx context.Context, acc Account, request M, messages, tools []M, effort string) (preparedRequest, bool, error) {
+	models, e := a.getModels(ctx, acc, false)
+	if e != nil {
+		return preparedRequest{}, false, errors.New("model_catalog_unavailable")
+	}
+	model, setting, ok := a.resolveModel(models, str(request, "model"), request)
+	if !ok {
+		return preparedRequest{}, false, errors.New("model_not_available")
+	}
+	body, e := upstreamBody(messages, tools, model, setting, effort)
+	if e != nil {
+		return preparedRequest{}, true, e
+	}
+	if !model.Vision {
+		for _, raw := range body["messages"].([]M) {
+			for _, p := range raw["content"].([]M) {
+				if p["type"] == "image_url" {
+					return preparedRequest{}, true, errors.New("model_does_not_support_images")
+				}
+			}
+		}
+	}
+	fresh, e := a.fresh(ctx, acc, false)
+	if e != nil {
+		return preparedRequest{}, false, errors.New("account_refresh_failed")
+	}
+	return preparedRequest{acc: fresh, model: model, body: body}, false, nil
 }
 
 func (a *App) chat(w http.ResponseWriter, r *http.Request, responses bool) {
@@ -482,20 +593,28 @@ func (a *App) chat(w http.ResponseWriter, r *http.Request, responses bool) {
 		fail(w, 400, "messages_required")
 		return
 	}
-	acc, e := a.pick(r.Context(), nil)
+	requested := str(body, "model")
+	stops, e := parseStops(body["stop"])
 	if e != nil {
-		if e == errNoAccount {
-			fail(w, 503, "no_enabled_account")
-		} else {
-			fail(w, 503, "account_concurrency_limit")
-		}
+		fail(w, 400, "invalid_stop")
 		return
 	}
-	defer a.release(acc.ID)
+	if len(stops) > 4 {
+		fail(w, 400, "too_many_stop_sequences")
+		return
+	}
+	effort := str(body, "reasoning_effort")
+	if responses {
+		effort = str(obj(body["reasoning"]), "effort")
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), a.cfg.Timeout)
+	defer cancel()
+	// Responses sessions are keyed by response id alone so a later turn can be
+	// continued on whichever account the pool picks.
 	if responses {
 		if prev := str(body, "previous_response_id"); prev != "" {
 			a.mu.Lock()
-			session, ok := a.sessions[acc.ID+":"+prev]
+			session, ok := a.sessions[prev]
 			a.mu.Unlock()
 			if !ok {
 				fail(w, 400, "previous_response_not_found")
@@ -507,88 +626,91 @@ func (a *App) chat(w http.ResponseWriter, r *http.Request, responses bool) {
 			messages = append([]M{{"role": "system", "content": instruction}}, messages...)
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), a.cfg.Timeout)
-	defer cancel()
-	models, e := a.getModels(ctx, acc, false)
-	if e != nil {
-		fail(w, 502, "model_catalog_unavailable")
-		return
-	}
-	var model Model
-	var setting ModelSetting
-	for _, m := range models {
-		st := a.store.setting(m.ID)
-		if !st.Disabled && (strings.EqualFold(m.ID, str(body, "model")) || st.Alias != "" && strings.EqualFold(st.Alias, str(body, "model"))) {
-			model = m
-			setting = st
+	stream := boolean(body, "stream", false)
+	started := time.Now()
+	tried := map[string]bool{}
+	var (
+		d         *downstream
+		result    Result
+		lastErr   error
+		modelID   = requested
+		accountID string
+		accepted  bool
+	)
+	// Each attempt resolves the request against one account. A drained account
+	// is retried on the next one as long as nothing reached the client yet.
+	for attempt := 0; ; attempt++ {
+		acc, pickErr := a.pick(r.Context(), tried)
+		if pickErr != nil {
+			if attempt == 0 {
+				if errors.Is(pickErr, errNoAccount) {
+					fail(w, 503, "no_enabled_account")
+				} else {
+					fail(w, 503, "account_concurrency_limit")
+				}
+				return
+			}
+			break
+		}
+		tried[acc.ID] = true
+		accountID = acc.ID
+		prep, clientFacing, prepErr := a.prepare(ctx, acc, body, messages, tools, effort)
+		if prepErr != nil {
+			a.release(acc.ID)
+			if clientFacing {
+				fail(w, 400, prepErr.Error())
+				return
+			}
+			lastErr = prepErr
+			if a.untried(tried) {
+				continue
+			}
+			break
+		}
+		accountID, modelID = prep.acc.ID, prep.model.ID
+		d = &downstream{w: w, ctx: ctx, stream: stream, responses: responses, id: "chatcmpl_" + randomID(), model: requested, created: time.Now().Unix(), indices: map[string]int{}, spec: spec, output: []M{}}
+		if responses {
+			d.id = "resp_" + randomID()
+		}
+		result, lastErr = a.streamReply(ctx, prep, d, messages, body, responses, stopFilter{stops: stops})
+		a.release(prep.acc.ID)
+		if lastErr == nil {
+			accepted = true
+			break
+		}
+		reason := exhaustionReason(lastErr)
+		if reason != "" {
+			if _, e := a.store.markExhausted(prep.acc.ID, reason); e != nil {
+				log.Printf("storage error: %v", e)
+			}
+		}
+		// Part of the reply already reached the client; a retry would corrupt it.
+		if d.started || reason == "" || !a.untried(tried) {
 			break
 		}
 	}
-	if model.ID == "" {
-		fail(w, 400, "model_not_available")
+	_ = a.store.record(Usage{Time: time.Now(), Model: modelID, Account: accountID, Tokens: result.Usage, Success: accepted, DurationMS: time.Since(started).Milliseconds()})
+	if accepted {
 		return
 	}
-	if value, ok := body["is_max_mode"].(float64); ok {
-		setting.Max = value != 0
-	} else if value, ok := body["is_max_mode"].(bool); ok {
-		setting.Max = value
+	status, kind, code, message := upstreamFailure(lastErr)
+	log.Printf("upstream failure model=%s account=%s status=%d code=%s message=%s", modelID, accountID, status, code, message)
+	if d == nil || !d.started {
+		writeJSON(w, status, M{"error": M{"type": kind, "code": code, "message": message}})
+	} else if responses {
+		_ = d.event("response.failed", M{"response": M{"id": d.id, "object": "response", "status": "failed", "error": M{"type": kind, "code": code, "message": message}}})
+	} else {
+		_ = d.send("", M{"error": M{"type": kind, "code": code, "message": message}})
 	}
-	effort := str(body, "reasoning_effort")
-	if responses {
-		effort = str(obj(body["reasoning"]), "effort")
-	}
-	up, e := upstreamBody(messages, tools, model, setting, effort)
-	if e != nil {
-		fail(w, 400, e.Error())
-		return
-	}
-	if !model.Vision {
-		for _, raw := range up["messages"].([]M) {
-			for _, p := range raw["content"].([]M) {
-				if p["type"] == "image_url" {
-					fail(w, 400, "model_does_not_support_images")
-					return
-				}
-			}
-		}
-	}
-	acc, e = a.fresh(ctx, acc, false)
-	if e != nil {
-		fail(w, 502, "account_refresh_failed")
-		return
-	}
-	filter := stopFilter{}
-	switch stop := body["stop"].(type) {
-	case string:
-		if len(stop) > 1024 {
-			fail(w, 400, "invalid_stop")
-			return
-		}
-		if stop != "" {
-			filter.stops = []string{stop}
-		}
-	case []any:
-		for _, v := range stop {
-			if s, ok := v.(string); ok && s != "" && len(s) <= 1024 {
-				filter.stops = append(filter.stops, s)
-			} else {
-				fail(w, 400, "invalid_stop")
-				return
-			}
-		}
-	}
-	if len(filter.stops) > 4 {
-		fail(w, 400, "too_many_stop_sequences")
-		return
-	}
-	stream := boolean(body, "stream", false)
-	d := &downstream{w: w, ctx: ctx, stream: stream, responses: responses, id: "chatcmpl_" + randomID(), model: str(body, "model"), created: time.Now().Unix(), indices: map[string]int{}, spec: spec, output: []M{}}
-	if responses {
-		d.id = "resp_" + randomID()
-	}
-	started := time.Now()
+}
+
+// streamReply drives one prepared attempt: it starts the downstream reply on the
+// first event, applies the stop filter, persists Responses history and completes
+// the reply. A failure before any event reaches the client lets the caller
+// retry the same request on another account.
+func (a *App) streamReply(ctx context.Context, prep preparedRequest, d *downstream, messages []M, request M, responses bool, filter stopFilter) (Result, error) {
 	began := false
-	result, e := a.runUpstream(ctx, acc, up, func(ev Event) error {
+	result, e := a.runUpstream(ctx, prep.acc, prep.body, func(ev Event) error {
 		if !began {
 			began = true
 			if err := d.start(); err != nil {
@@ -603,60 +725,49 @@ func (a *App) chat(w http.ResponseWriter, r *http.Request, responses bool) {
 		}
 		return d.emit(ev)
 	})
-	if e == nil {
-		if !began {
-			e = d.start()
-		}
-		if e == nil {
-			if tail := filter.feed("", true); tail != "" {
-				e = d.emit(Event{Kind: "text", Text: tail})
-			}
-		}
-		if filter.stopped {
-			result.Finish = "stop"
-		}
-		if e == nil && responses && boolean(body, "store", true) {
-			assistant := M{"role": "assistant", "content": d.text}
-			if len(result.Tools) > 0 {
-				calls := []any{}
-				for _, tc := range result.Tools {
-					calls = append(calls, M{"id": tc.ID, "type": "function", "function": M{"name": tc.Name, "arguments": tc.Args}})
-				}
-				assistant["tool_calls"] = calls
-			}
-			history := append(append([]M{}, messages...), assistant)
-			encoded, _ := json.Marshal(history)
-			if len(encoded) <= 4<<20 {
-				a.mu.Lock()
-				if len(a.sessions) >= 64 {
-					var oldestKey string
-					var oldest time.Time
-					for k, s := range a.sessions {
-						if oldestKey == "" || s.At.Before(oldest) {
-							oldestKey = k
-							oldest = s.At
-						}
-					}
-					delete(a.sessions, oldestKey)
-				}
-				a.sessions[acc.ID+":"+d.id] = Session{history, time.Now()}
-				a.mu.Unlock()
-			}
-		}
-		if e == nil {
-			e = d.finish(result)
-		}
-	}
-	_ = a.store.record(Usage{Time: time.Now(), Model: model.ID, Account: acc.ID, Tokens: result.Usage, Success: e == nil, DurationMS: time.Since(started).Milliseconds()})
 	if e != nil {
-		status, kind, code, message := upstreamFailure(e)
-		log.Printf("upstream failure model=%s account=%s status=%d code=%s message=%s", model.ID, acc.ID, status, code, message)
-		if !d.started {
-			writeJSON(w, status, M{"error": M{"type": kind, "code": code, "message": message}})
-		} else if responses {
-			_ = d.event("response.failed", M{"response": M{"id": d.id, "object": "response", "status": "failed", "error": M{"type": kind, "code": code, "message": message}}})
-		} else {
-			_ = d.send("", M{"error": M{"type": kind, "code": code, "message": message}})
+		return result, e
+	}
+	if !began {
+		if e = d.start(); e != nil {
+			return result, e
 		}
 	}
+	if tail := filter.feed("", true); tail != "" {
+		if e = d.emit(Event{Kind: "text", Text: tail}); e != nil {
+			return result, e
+		}
+	}
+	if filter.stopped {
+		result.Finish = "stop"
+	}
+	if responses && boolean(request, "store", true) {
+		assistant := M{"role": "assistant", "content": d.text}
+		if len(result.Tools) > 0 {
+			calls := []any{}
+			for _, tc := range result.Tools {
+				calls = append(calls, M{"id": tc.ID, "type": "function", "function": M{"name": tc.Name, "arguments": tc.Args}})
+			}
+			assistant["tool_calls"] = calls
+		}
+		history := append(append([]M{}, messages...), assistant)
+		encoded, _ := json.Marshal(history)
+		if len(encoded) <= 4<<20 {
+			a.mu.Lock()
+			if len(a.sessions) >= 64 {
+				var oldestKey string
+				var oldest time.Time
+				for k, s := range a.sessions {
+					if oldestKey == "" || s.At.Before(oldest) {
+						oldestKey = k
+						oldest = s.At
+					}
+				}
+				delete(a.sessions, oldestKey)
+			}
+			a.sessions[d.id] = Session{history, time.Now()}
+			a.mu.Unlock()
+		}
+	}
+	return result, d.finish(result)
 }

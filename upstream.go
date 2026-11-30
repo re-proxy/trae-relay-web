@@ -323,7 +323,7 @@ func (a *App) runUpstream(ctx context.Context, acc Account, body M, sink func(Ev
 		}
 		return result, e
 	}
-	return Result{Finish: "stop", Usage: M{}}, errors.New("upstream_authentication_failed")
+	return Result{Finish: "stop", Usage: M{}}, &UpstreamError{Cause: "upstream_authentication_failed"}
 }
 
 // streamOnce performs a single upstream attempt and reports whether any event

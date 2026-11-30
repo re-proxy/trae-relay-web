@@ -144,7 +144,7 @@
 - `TestStreamAuthErrorRefreshesOnce`：流内 code 1001 触发刷新并重试一次，第二次请求使用新 token 成功，新 token 落盘。
 - `TestFirstEventTimeoutIsReported`：上游 100 毫秒内无事件时返回 `502 upstream_first_event_timeout`。
 
-## 多账号池验证
+## 多账号池验证（2026-11-05；默认策略已被后文《多账号调度模式》取代）
 
 启用多个账号时不再只用第一个账号：`pick` 按轮询（或 `RELAY_ACCOUNT_SELECT=credits` 时按最近余额降序）选择可用账号，每个账号受 `RELAY_MAX_CONCURRENT` 限制，全部占满或仍在 `RELAY_ACCOUNT_MIN_INTERVAL_MS` 间隔内时最多排队 `RELAY_ACCOUNT_QUEUE_MS`（默认 30 秒），超时返回 `503 account_concurrency_limit`，无启用账号返回 `503 no_enabled_account`。`/v1/models` 合并所有启用账号目录，后台目录刷新也遍历全部启用账号。
 
@@ -227,3 +227,26 @@ Go 默认的 `User-Agent: Go-http-client/1.1` 会被上游当作非客户端流�
 - 自动重绘只在当前页面数据变化且没有待编辑内容时发生，模型搜索/筛选、草稿与折叠状态保持；登出、隐藏与页面离开停止轮询。截图不代表真实账号余额。
 
 真实上游和 Docker 运行的既有验证边界保持不变。
+
+## 多账号调度模式（2026-11-29）
+
+账号不再只能启用一个：`/admin/account` 的 `enable` 只启用目标账号，不再停用其他账号。账号池新增两种模式，由 `poolMode()` 读取加密状态中的选择，未选择时回落到 `RELAY_ACCOUNT_MODE`（默认 `failover`），可在账号页即时切换：
+
+- **耗尽后切换**（`failover`）：按保存顺序（管理页 `↑` / `↓` 调整的优先级）优先使用第一个可用账号，并发占满或最小间隔内才溢出到下一个；不会在有额度时主动轮换。
+- **负载均衡**（`balance`）：按轮询（`RELAY_ACCOUNT_SELECT=credits` 时按最近余额降序）把请求分给全部启用账号。
+
+上游返回 code 1005，或凭据刷新/鉴权失败（HTTP 401、code 1001）时，`chat` 把该账号标记为 `quota_exhausted` / `auth_failed` 并持久化；若此时尚未向客户端发出任何事件，同一请求改投下一个账号，客户端仍拿到正常结果；标记的账号在后续请求中被跳过，余额查询显示积分回补、重新授权或手动「恢复调度」后清除。全部账号都被标记时仍按顺序尝试一次，让客户端拿到账号自身的 403 / 401，而不是新增的池级错误。限流（429 / 4008 / 4011）不触发切换，也不标记账号。
+
+Responses 会话缓存改为按响应 id 保存（不再拼账号 id），多账号模式下 `previous_response_id` 仍可继续对话。
+
+新增 7 项离线测试（`go test -race ./...` 全部通过，无数据竞争报告；`gofmt -l .` 无输出、`go vet ./...` 与原生构建通过），当前完整套件 **56 项**：
+
+- `TestFailoverKeepsOneAccountUntilItFails`：有额度时始终选中队首账号；`moveAccount` 改变优先级；标记耗尽后跳过，清除后恢复。
+- `TestFailoverRetriesOnQuotaAndMarksExhausted`：首个账号 code 1005 时同一次请求改投第二个账号并成功，第一个账号被标记 `quota_exhausted`；下一次请求不再使用它；清除标记后重新优先。
+- `TestFailoverFallsBackWhenEveryAccountIsExhausted`：全部账号耗尽时仍返回兜底账号，不产生新的池级错误。
+- `TestPoolModesSelectDifferentAccounts`：failover 不轮换、balance 轮换，模式选择写入加密状态并在重新打开后保留。
+- `TestAccountModePriorityAndRecoveryControls`：`/admin/account-mode` 切换与非法值拒绝、`enable` 不再停用其他账号、`move` 调整优先级并拒绝越界 delta、`recover` 清除标记、`/admin/state` 暴露 `account_mode` 与耗尽原因。
+- `TestPositiveBalanceClearsExhaustion`：余额查询返回正数积分后自动清除耗尽标记。
+- `TestPoolCreditOrderAndMinInterval` 改为显式使用 `balance` 模式，原有余额排序与最小间隔断言保持。
+
+管理页账号页新增模式切换、优先级徽标与 `↑` / `↓`、耗尽原因与「恢复调度」按钮；`node --check web/app.js` 通过，无头浏览器渲染的 DOM 含两种模式按钮、优先级徽标与耗尽状态，界面预览见 [账号页多账号模式](docs/account-modes.png)（离线演示账号，非真实账号）。真实双账号的切换与上游额度耗尽的真机表现未实测（本地只有单个 Trae 账号），行为由离线夹具覆盖；Docker 运行边界不变。

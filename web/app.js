@@ -23,6 +23,7 @@ function checkinLabel(a){if(a.checkin_day!==localDay())return {text:'今日未�
 async function api(path,body,signal){const res=await fetch('/admin/'+path,{method:body===undefined?'GET':'POST',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),credentials:'same-origin',signal});const data=await res.json().catch(()=>({}));if(!res.ok){if(res.status===401)showLogin();throw Error(data.error?.message||'请求失败');}return data;}
 async function action(fn){interactionDepth++;uiRevision++;try{await fn();}catch(e){notice(e.message);}finally{interactionDepth--;if(S&&!document.hidden)poller.wake();}}
 function button(text,fn,cls){const b=el('button',text,cls);b.onclick=()=>action(async()=>{b.disabled=true;try{await fn();}finally{b.disabled=false;}});return b;}
+function iconButton(text,label,fn){const b=button(text,fn,'icon');b.title=label;b.setAttribute('aria-label',label);return b;}
 function link(text,path){const a=el('a',text);a.href=path;a.onclick=go;return a;}
 
 function go(event){const a=event.currentTarget;if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;event.preventDefault();if(a.pathname===location.pathname){render();return;}history.pushState({},'',a.pathname);render();}
@@ -37,7 +38,7 @@ const page=currentPage().id;
 if((page==='accounts'&&authorization)||(page==='keys'&&pinnedKey)||(page==='models'&&modelDrafts.size)||interactionDepth||content.contains(document.activeElement))return false;
 return !Array.from(content.querySelectorAll('.keyForm input')).some(input=>input.value.trim());
 }
-function pageData(state,page){if(page==='accounts')return [state.accounts,state.checkin_enabled,state.checkin_at];if(page==='models')return [state.models,state.settings,state.efficiency_enabled,state.efficiency];if(page==='keys')return state.keys;return state.usage;}
+function pageData(state,page){if(page==='accounts')return [state.accounts,state.checkin_enabled,state.checkin_at,state.account_mode];if(page==='models')return [state.models,state.settings,state.efficiency_enabled,state.efficiency];if(page==='keys')return state.keys;return state.usage;}
 async function autoRefresh(signal){
 const version=sessionVersion,revision=uiRevision;
 if(S.accounts.some(account=>account.enabled)&&Date.now()-lastBalanceAttempt>=60000){
@@ -76,30 +77,62 @@ function emptyBox(title,text,steps){const box=el('section',undefined,'empty');bo
 function fact(label,value,note,cls){const d=el('div');d.append(el('dt',label),el('dd',value,cls));if(note)d.append(el('p',note,'factNote'));return d;}
 
 /* ---------- accounts ---------- */
+const ACCOUNT_MODES=[
+{id:'failover',label:'耗尽后切换',hint:'按下方顺序优先使用第一个账号；它积分耗尽或凭据失效后自动切到下一个，恢复后再回到队首。'},
+{id:'balance',label:'负载均衡',hint:'每次请求在全部启用账号间轮流分发，适合把并发摊到多个账号上。'}
+];
+function poolMode(){return S&&S.account_mode==='balance'?'balance':'failover';}
+function modePanel(){
+const mode=poolMode(),box=el('section',undefined,'modePanel'),info=el('div');
+info.append(el('h2','多账号模式'),el('p',ACCOUNT_MODES.find(item=>item.id===mode).hint));
+const group=el('div',undefined,'modeSwitch');group.setAttribute('role','group');group.setAttribute('aria-label','多账号模式');
+for(const item of ACCOUNT_MODES){
+const b=el('button',item.label);
+b.type='button';b.title=item.hint;
+b.setAttribute('aria-pressed',String(item.id===mode));
+if(item.id===mode)b.className='on';
+b.onclick=()=>action(async()=>{if(poolMode()===item.id)return;await api('account-mode',{mode:item.id});await refresh();notice('多账号模式已切换为'+item.label);});
+group.append(b);
+}
+box.append(info,group);return box;
+}
 function accountsPage(page){
 const s=S,root=el('div',undefined,'page');
 const add=el('button','＋ 添加账号','primary');add.onclick=()=>action(startLogin);
 root.append(pageHead(page,s.accounts.length?`${s.accounts.length} 个账号 · ${s.accounts.filter(a=>a.enabled).length} 个启用`:'',[button('刷新',refresh),add]));
 if(!s.accounts.length)root.append(emptyBox('还没有账号','添加账号并完成官方授权，这条中继才开始转发请求。',['点击「添加账号」，在打开的页面完成 Trae 官方登录','登录后浏览器会跳到本机回调地址，复制地址栏里的完整 URL','粘贴回来提交，凭据加密保存在服务器']));
-else{const grid=el('div',undefined,'accountGrid');for(const a of s.accounts)grid.append(accountCard(a,s));root.append(grid);}
+else{root.append(modePanel());const grid=el('div',undefined,'accountGrid');s.accounts.forEach((a,i)=>grid.append(accountCard(a,s,i)));root.append(grid);}
 if(authorization)root.append(authPanel());
 return root;
 }
 
-function accountCard(a,s){
+function accountCard(a,s,index){
+const failover=poolMode()==='failover';
 const card=el('article',undefined,'accountCard'),head=el('div',undefined,'accountHead'),identity=el('div'),avatar=el('span',a.name.slice(0,1).toUpperCase(),'avatar'),title=el('div');
 title.append(el('strong',a.name),el('small',a.scope==='saas'?'企业 SaaS · '+a.tenant_name:'TRAE CN / 个人账号'));
-identity.className='identity';identity.append(avatar,title);head.append(identity,el('span',a.enabled?'当前启用':'未启用',a.enabled?'pill active':'pill'));card.append(head);
+identity.className='identity';identity.append(avatar,title);
+const badges=el('div',undefined,'accountBadges');
+if(failover&&s.accounts.length>1)badges.append(el('span','优先级 '+(index+1),'pill'));
+if(a.exhausted)badges.append(el('span',a.exhaust_reason==='auth_failed'?'凭据失效':'积分耗尽','pill bad'));
+badges.append(el('span',a.enabled?'已启用':'未启用',a.enabled?'pill active':'pill'));
+head.append(identity,badges);card.append(head);
 const facts=el('dl',undefined,'facts');
 facts.append(fact('账号连通性',a.check?(a.check.ok?'连接正常':'验证失败'):'尚未验证',a.check?(a.check.ok?a.check.model_count+' 个模型 · '+a.check.latency_ms+' ms':a.check.error)+' · '+clock(a.check.checked_at):'点击「验证连通性」读取账号身份与模型目录',a.check?.ok?'green':''));
 const bal=a.balance;
 facts.append(fact(a.scope==='saas'?'套餐额度 / CNY':'剩余积分',bal?.ok?(bal.kind==='personal'?fmt(bal.remaining):bal.plan_quota!==undefined?'¥'+fmt(bal.plan_quota):'控制台查看'):bal?'查询失败':'—',bal?(bal.ok?clock(bal.checked_at):bal.error):'点击「查询余额」向官方接口读取',bal?.ok?'':bal?'warn':''));
 if(a.scope!=='saas'){const label=checkinLabel(a);facts.append(fact('每日签到',label.text,a.checkin_off?'已关闭自动签到':'自动签到 · 每天 '+(s.checkin_at||'')+'（服务端时间）',label.cls));}
+if(a.exhausted)facts.append(fact('账号状态',a.exhaust_reason==='auth_failed'?'凭据失效':'积分耗尽',(a.exhausted_at?new Date(a.exhausted_at*1000).toLocaleString()+' · ':'')+'余额回补或点「恢复调度」后重新参与转发','warn'));
 card.append(facts);
 if(a.scope==='saas'){const usage=el('a','在官方控制台查看实际消费 ↗');usage.href='https://console.enterprise.trae.cn/personal/usage';usage.target='_blank';usage.rel='noopener noreferrer';usage.className='inlineLink';card.append(usage);}
 const actions=el('div',undefined,'actions');
+if(a.exhausted)actions.append(button('恢复调度',async()=>{await api('account',{id:a.id,action:'recover'});notice('已恢复 '+a.name+' 的转发资格');await refresh();}));
 if(a.scope!=='saas')actions.append(button('立即签到',async()=>{const r=await api('account/checkin',{id:a.id});notice(r.message||('签到结果 '+r.result));await refresh();}),button(a.checkin_off?'开启自动签到':'关闭自动签到',async()=>{await api('account/checkin',{id:a.id,action:'auto',enabled:!!a.checkin_off});await refresh();}));
-actions.append(button('验证连通性',async()=>{const r=await api('account/check',{id:a.id});notice(r.ok?'身份和模型目录验证通过（未发送生成请求）':'验证失败：'+r.error);await refresh();}),button('查询余额',async()=>{const r=await api('account/balance',{id:a.id});notice(r.ok?'余额信息已更新':'查询失败：'+r.error);await refresh();}),button(a.enabled?'停用':'启用',async()=>{await api('account',{id:a.id,action:a.enabled?'disable':'enable'});await refresh();}),button('重命名',async()=>{const name=prompt('账号名称',a.name);if(name){await api('account',{id:a.id,action:'rename',name});await refresh();}}),button('删除',async()=>{if(confirm('删除此账号的加密凭据？')){await api('account',{id:a.id,action:'delete'});await refresh();}}));
+actions.append(button('验证连通性',async()=>{const r=await api('account/check',{id:a.id});notice(r.ok?'身份和模型目录验证通过（未发送生成请求）':'验证失败：'+r.error);await refresh();}),button('查询余额',async()=>{const r=await api('account/balance',{id:a.id});notice(r.ok?'余额信息已更新':'查询失败：'+r.error);await refresh();}));
+if(failover&&s.accounts.length>1){
+if(index>0)actions.append(iconButton('↑','提升 '+a.name+' 的优先级',async()=>{await api('account',{id:a.id,action:'move',delta:-1});await refresh();}));
+if(index<s.accounts.length-1)actions.append(iconButton('↓','降低 '+a.name+' 的优先级',async()=>{await api('account',{id:a.id,action:'move',delta:1});await refresh();}));
+}
+actions.append(button(a.enabled?'停用':'启用',async()=>{await api('account',{id:a.id,action:a.enabled?'disable':'enable'});await refresh();}),button('重命名',async()=>{const name=prompt('账号名称',a.name);if(name){await api('account',{id:a.id,action:'rename',name});await refresh();}}),button('删除',async()=>{if(confirm('删除此账号的加密凭据？')){await api('account',{id:a.id,action:'delete'});await refresh();}}));
 card.append(actions);return card;
 }
 

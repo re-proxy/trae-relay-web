@@ -254,7 +254,10 @@ func (a *App) refreshCredits(ctx context.Context, acc Account) {
 	a.store.mu.Unlock()
 	if e != nil {
 		log.Printf("storage error: %v", e)
+		return
 	}
+	// A credited check-in may refill an account the pool had marked exhausted.
+	a.recoverFromBalance(acc.ID, balance)
 }
 
 // doCheckin returns 0 credited, 1 already claimed today, -1 failed, -2 account

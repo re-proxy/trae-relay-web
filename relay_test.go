@@ -710,7 +710,7 @@ func TestPoolRoundRobinAndQueue(t *testing.T) {
 	}
 }
 func TestPoolCreditOrderAndMinInterval(t *testing.T) {
-	a := testAppConfig(t, Config{Concurrency: 1, SelectByCredits: true})
+	a := testAppConfig(t, Config{Concurrency: 1, SelectByCredits: true, AccountMode: AccountModeBalance})
 	addAccount(t, a, "low", M{"remaining": 10.0}, poolModels("m1"))
 	addAccount(t, a, "high", M{"remaining": 900.0}, poolModels("m1"))
 	addAccount(t, a, "unknown", nil, poolModels("m1"))
@@ -730,6 +730,132 @@ func TestPoolCreditOrderAndMinInterval(t *testing.T) {
 		t.Fatalf("min interval ignored: %v %v", second.ID, e)
 	}
 }
+func TestFailoverKeepsOneAccountUntilItFails(t *testing.T) {
+	a := testAppConfig(t, Config{Concurrency: 2})
+	addAccount(t, a, "primary", nil, poolModels("m1"))
+	addAccount(t, a, "secondary", nil, poolModels("m1"))
+	seen := []string{}
+	for i := 0; i < 3; i++ {
+		acc, e := a.pick(context.Background(), nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		a.release(acc.ID)
+		seen = append(seen, acc.ID)
+	}
+	for _, id := range seen {
+		if id != "primary" {
+			t.Fatalf("failover rotated while the primary had capacity: %v", seen)
+		}
+	}
+	// The saved order is the priority order, so moving the second account up
+	// makes it the next request's first choice.
+	if ok, e := a.store.moveAccount("secondary", -1); e != nil || !ok {
+		t.Fatalf("move failed: %v %v", ok, e)
+	}
+	if acc, e := a.pick(context.Background(), nil); e != nil || acc.ID != "secondary" {
+		t.Fatalf("priority not applied: %v %v", acc.ID, e)
+	} else {
+		a.release(acc.ID)
+	}
+	if ok, e := a.store.markExhausted("secondary", "quota_exhausted"); e != nil || !ok {
+		t.Fatal(e)
+	}
+	if acc, e := a.pick(context.Background(), nil); e != nil || acc.ID != "primary" {
+		t.Fatalf("exhausted account still preferred: %v %v", acc.ID, e)
+	} else {
+		a.release(acc.ID)
+	}
+	if ok, e := a.store.clearExhausted("secondary"); e != nil || !ok {
+		t.Fatal(e)
+	}
+	if acc, e := a.pick(context.Background(), nil); e != nil || acc.ID != "secondary" {
+		t.Fatalf("recovered account not restored: %v %v", acc.ID, e)
+	} else {
+		a.release(acc.ID)
+	}
+}
+
+func TestFailoverRetriesOnQuotaAndMarksExhausted(t *testing.T) {
+	a := testAppConfig(t, Config{})
+	addAccount(t, a, "primary", nil, poolModels("test-model"))
+	addAccount(t, a, "secondary", nil, poolModels("test-model"))
+	var primary, secondary atomic.Int32
+	fixture(t, a, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Cloud-IDE-JWT TOKEN_primary" {
+			primary.Add(1)
+			fmt.Fprint(w, "event: error\ndata: {\"code\":1005,\"message\":\"no quota left\"}\n\n")
+			return
+		}
+		secondary.Add(1)
+		fmt.Fprint(w, "event: output\ndata: {\"content\":\"served by secondary\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n")
+	})
+	w := request(a, "POST", "/v1/chat/completions", chatBody(false), a.store.apiKey(), nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "served by secondary") {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if primary.Load() != 1 || secondary.Load() != 1 {
+		t.Fatalf("attempts primary=%d secondary=%d", primary.Load(), secondary.Load())
+	}
+	acc, ok := a.store.find("primary")
+	if !ok || !acc.Exhausted || acc.ExhaustReason != "quota_exhausted" || acc.ExhaustedAt == 0 {
+		t.Fatalf("exhaustion not recorded: %+v", acc)
+	}
+	w = request(a, "POST", "/v1/chat/completions", chatBody(false), a.store.apiKey(), nil)
+	if w.Code != 200 || primary.Load() != 1 {
+		t.Fatalf("drained account reused: %d %s", primary.Load(), w.Body.String())
+	}
+	// Lifting the mark returns the account to the front of the pool.
+	if ok, e := a.store.clearExhausted("primary"); e != nil || !ok {
+		t.Fatal(e)
+	}
+	if next, e := a.pick(context.Background(), nil); e != nil || next.ID != "primary" {
+		t.Fatalf("recovered primary not preferred: %v %v", next.ID, e)
+	}
+}
+
+func TestFailoverFallsBackWhenEveryAccountIsExhausted(t *testing.T) {
+	a := testAppConfig(t, Config{})
+	addAccount(t, a, "only", nil, poolModels("test-model"))
+	if ok, e := a.store.markExhausted("only", "quota_exhausted"); e != nil || !ok {
+		t.Fatal(e)
+	}
+	acc, e := a.pick(context.Background(), nil)
+	if e != nil || acc.ID != "only" {
+		t.Fatalf("no last-resort account: %v %v", acc.ID, e)
+	}
+}
+
+func TestPoolModesSelectDifferentAccounts(t *testing.T) {
+	a := testAppConfig(t, Config{Concurrency: 2})
+	if a.poolMode() != AccountModeFailover {
+		t.Fatalf("unexpected default mode %s", a.poolMode())
+	}
+	addAccount(t, a, "acc1", nil, poolModels("m1"))
+	addAccount(t, a, "acc2", nil, poolModels("m1"))
+	failoverFirst, _ := a.pick(context.Background(), nil)
+	a.release(failoverFirst.ID)
+	failoverSecond, _ := a.pick(context.Background(), nil)
+	a.release(failoverSecond.ID)
+	if failoverFirst.ID != failoverSecond.ID {
+		t.Fatalf("failover rotated: %v %v", failoverFirst.ID, failoverSecond.ID)
+	}
+	if e := a.store.setAccountMode(AccountModeBalance); e != nil {
+		t.Fatal(e)
+	}
+	balanceFirst, _ := a.pick(context.Background(), nil)
+	a.release(balanceFirst.ID)
+	balanceSecond, _ := a.pick(context.Background(), nil)
+	a.release(balanceSecond.ID)
+	if balanceFirst.ID == balanceSecond.ID {
+		t.Fatalf("balance did not rotate: %v %v", balanceFirst.ID, balanceSecond.ID)
+	}
+	reopened, e := openStore(a.cfg.DataDir, a.cfg.MasterKey)
+	if e != nil || reopened.accountMode() != AccountModeBalance {
+		t.Fatalf("mode not persisted: %v %v", reopened, e)
+	}
+}
+
 func TestModelsMergeAcrossAccounts(t *testing.T) {
 	a := testApp(t)
 	addAccount(t, a, "acc1", nil, poolModels("only-a"))

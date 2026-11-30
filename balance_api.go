@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 	"math"
 	"net/http"
 	"sync"
@@ -38,6 +39,27 @@ func cachedBalance(v M) bool {
 	age := time.Since(t)
 	_, ok := v["ok"].(bool)
 	return ok && !t.IsZero() && age >= 0 && age < balanceCacheTTL
+}
+
+// balanceRecovered reports a successful snapshot that shows credits again. Such
+// a snapshot clears an earlier quota-exhausted mark so the account re-enters the
+// pool without waiting for an operator.
+func balanceRecovered(v M) bool {
+	if !boolean(v, "ok", false) {
+		return false
+	}
+	remaining, ok := finite(v, "remaining")
+	return ok && remaining > 0
+}
+
+// recoverFromBalance clears a stale exhaustion mark after a positive reading.
+func (a *App) recoverFromBalance(id string, v M) {
+	if !balanceRecovered(v) {
+		return
+	}
+	if _, e := a.store.clearExhausted(id); e != nil {
+		log.Printf("storage error: %v", e)
+	}
 }
 
 func (a *App) readAccountBalance(ctx context.Context, acc Account) AccountBalance {
@@ -80,6 +102,7 @@ func (a *App) readAccountBalance(ctx context.Context, acc Account) AccountBalanc
 		if err != nil {
 			return AccountBalance{AccountID: acc.ID, Kind: "unknown", CheckedAt: balanceTime(value["checked_at"]), Error: "storage_write_failed"}
 		}
+		a.recoverFromBalance(acc.ID, value)
 	}
 	result := AccountBalance{AccountID: acc.ID, Kind: "personal", Unit: "credits", OK: boolean(value, "ok", false), CheckedAt: balanceTime(value["checked_at"]), Cached: cached}
 	if acc.Scope == "saas" {

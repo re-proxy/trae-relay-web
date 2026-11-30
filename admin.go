@@ -80,10 +80,11 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: "relay_admin", Path: "/admin", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		writeJSON(w, 200, M{"ok": true})
 	case r.URL.Path == "/admin/state" && r.Method == "GET":
+		mode := a.poolMode()
 		a.store.mu.Lock()
 		accounts := []M{}
 		for _, acc := range a.store.state.Accounts {
-			accounts = append(accounts, M{"id": acc.ID, "name": acc.Name, "enabled": acc.Enabled, "scope": acc.Scope, "tenant_name": acc.TenantName, "expiry": acc.Expiry, "check": acc.Check, "balance": acc.Balance, "checkin_day": acc.CheckinDay, "checkin_result": acc.CheckinResult, "checkin_off": acc.CheckinOff})
+			accounts = append(accounts, M{"id": acc.ID, "name": acc.Name, "enabled": acc.Enabled, "scope": acc.Scope, "tenant_name": acc.TenantName, "expiry": acc.Expiry, "check": acc.Check, "balance": acc.Balance, "checkin_day": acc.CheckinDay, "checkin_result": acc.CheckinResult, "checkin_off": acc.CheckinOff, "exhausted": acc.Exhausted, "exhaust_reason": acc.ExhaustReason, "exhausted_at": acc.ExhaustedAt})
 		}
 		settings := map[string]ModelSetting{}
 		for k, v := range a.store.state.Models {
@@ -111,7 +112,20 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 		if efficiencyEnabled {
 			efficiency = a.efficiency(models, settings, benchmarks, time.Now())
 		}
-		writeJSON(w, 200, M{"accounts": accounts, "models": models, "settings": settings, "efficiency_enabled": efficiencyEnabled, "efficiency": efficiency, "usage": usage, "keys": keys, "in_flight": inflight, "api_key_suffix": suffix(a.store.apiKey()), "version": "0.1.0", "checkin_enabled": a.cfg.CheckinEnabled, "checkin_at": fmt.Sprintf("%02d:%02d", a.cfg.CheckinHour, a.cfg.CheckinMinute)})
+		writeJSON(w, 200, M{"accounts": accounts, "account_mode": mode, "models": models, "settings": settings, "efficiency_enabled": efficiencyEnabled, "efficiency": efficiency, "usage": usage, "keys": keys, "in_flight": inflight, "api_key_suffix": suffix(a.store.apiKey()), "version": "0.1.0", "checkin_enabled": a.cfg.CheckinEnabled, "checkin_at": fmt.Sprintf("%02d:%02d", a.cfg.CheckinHour, a.cfg.CheckinMinute)})
+	case r.URL.Path == "/admin/account-mode" && r.Method == "POST":
+		var b struct {
+			Mode string `json:"mode"`
+		}
+		if decode(w, r, &b) != nil || (b.Mode != AccountModeFailover && b.Mode != AccountModeBalance) {
+			fail(w, 400, "invalid_account_mode")
+			return
+		}
+		if e := a.store.setAccountMode(b.Mode); e != nil {
+			fail(w, 500, "storage_write_failed")
+			return
+		}
+		writeJSON(w, 200, M{"ok": true, "mode": b.Mode})
 	case r.URL.Path == "/admin/efficiency" && r.Method == "POST":
 		var b struct {
 			Enabled bool `json:"enabled"`
@@ -171,9 +185,42 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 			ID     string `json:"id"`
 			Action string `json:"action"`
 			Name   string `json:"name"`
+			Delta  int    `json:"delta"`
 		}
 		if decode(w, r, &b) != nil {
 			fail(w, 400, "invalid_json")
+			return
+		}
+		// Priority and recovery touch no credentials, so they stay available while
+		// requests are in flight.
+		switch b.Action {
+		case "move":
+			if b.Delta != 1 && b.Delta != -1 {
+				fail(w, 400, "invalid_delta")
+				return
+			}
+			ok, e := a.store.moveAccount(b.ID, b.Delta)
+			if e != nil {
+				fail(w, 500, "storage_write_failed")
+				return
+			}
+			if !ok {
+				fail(w, 404, "account_not_found")
+				return
+			}
+			writeJSON(w, 200, M{"ok": true})
+			return
+		case "recover":
+			ok, e := a.store.clearExhausted(b.ID)
+			if e != nil {
+				fail(w, 500, "storage_write_failed")
+				return
+			}
+			if !ok {
+				fail(w, 404, "account_not_found")
+				return
+			}
+			writeJSON(w, 200, M{"ok": true})
 			return
 		}
 		a.mu.Lock()
@@ -206,9 +253,9 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 			}
 			a.store.state.Accounts[index].Name = b.Name
 		case "enable":
-			for i := range a.store.state.Accounts {
-				a.store.state.Accounts[i].Enabled = i == index
-			}
+			// Several accounts may stay enabled at once; the pool mode decides how
+			// they share traffic and the saved order is the failover priority.
+			a.store.state.Accounts[index].Enabled = true
 		case "disable":
 			a.store.state.Accounts[index].Enabled = false
 		case "delete":
