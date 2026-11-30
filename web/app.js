@@ -122,6 +122,7 @@ const bal=a.balance;
 facts.append(fact(a.scope==='saas'?'套餐额度 / CNY':'剩余积分',bal?.ok?(bal.kind==='personal'?fmt(bal.remaining):bal.plan_quota!==undefined?'¥'+fmt(bal.plan_quota):'控制台查看'):bal?'查询失败':'—',bal?(bal.ok?clock(bal.checked_at):bal.error):'点击「查询余额」向官方接口读取',bal?.ok?'':bal?'warn':''));
 if(a.scope!=='saas'){const label=checkinLabel(a);facts.append(fact('每日签到',label.text,a.checkin_off?'已关闭自动签到':'自动签到 · 每天 '+(s.checkin_at||'')+'（服务端时间）',label.cls));}
 if(a.exhausted)facts.append(fact('账号状态',a.exhaust_reason==='auth_failed'?'凭据失效':'积分耗尽',(a.exhausted_at?new Date(a.exhausted_at*1000).toLocaleString()+' · ':'')+'余额回补或点「恢复调度」后重新参与转发','warn'));
+if(a.last_failure)facts.append(fact('上次上游失败',(a.last_failure.status?'HTTP '+a.last_failure.status+' ':'')+(a.last_failure.code?'code '+a.last_failure.code:'上游拒绝'),clock(a.last_failure.at)+' · '+(a.last_failure.message||'无详情'),'warn'));
 card.append(facts);
 if(a.scope==='saas'){const usage=el('a','在官方控制台查看实际消费 ↗');usage.href='https://console.enterprise.trae.cn/personal/usage';usage.target='_blank';usage.rel='noopener noreferrer';usage.className='inlineLink';card.append(usage);}
 const actions=el('div',undefined,'actions');

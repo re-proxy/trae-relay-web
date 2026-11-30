@@ -81,10 +81,20 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, M{"ok": true})
 	case r.URL.Path == "/admin/state" && r.Method == "GET":
 		mode := a.poolMode()
+		a.mu.Lock()
+		failures := map[string]M{}
+		for id, failure := range a.failures {
+			failures[id] = failure
+		}
+		a.mu.Unlock()
 		a.store.mu.Lock()
 		accounts := []M{}
 		for _, acc := range a.store.state.Accounts {
-			accounts = append(accounts, M{"id": acc.ID, "name": acc.Name, "enabled": acc.Enabled, "scope": acc.Scope, "tenant_name": acc.TenantName, "expiry": acc.Expiry, "check": acc.Check, "balance": acc.Balance, "checkin_day": acc.CheckinDay, "checkin_result": acc.CheckinResult, "checkin_off": acc.CheckinOff, "exhausted": acc.Exhausted, "exhaust_reason": acc.ExhaustReason, "exhausted_at": acc.ExhaustedAt})
+			entry := M{"id": acc.ID, "name": acc.Name, "enabled": acc.Enabled, "scope": acc.Scope, "tenant_name": acc.TenantName, "expiry": acc.Expiry, "check": acc.Check, "balance": acc.Balance, "checkin_day": acc.CheckinDay, "checkin_result": acc.CheckinResult, "checkin_off": acc.CheckinOff, "exhausted": acc.Exhausted, "exhaust_reason": acc.ExhaustReason, "exhausted_at": acc.ExhaustedAt}
+			if failure, ok := failures[acc.ID]; ok {
+				entry["last_failure"] = failure
+			}
+			accounts = append(accounts, entry)
 		}
 		settings := map[string]ModelSetting{}
 		for k, v := range a.store.state.Models {

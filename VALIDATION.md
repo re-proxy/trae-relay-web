@@ -250,3 +250,16 @@ Responses 会话缓存改为按响应 id 保存（不再拼账号 id），多账
 - `TestPoolCreditOrderAndMinInterval` 改为显式使用 `balance` 模式，原有余额排序与最小间隔断言保持。
 
 管理页账号页新增模式切换、优先级徽标与 `↑` / `↓`、耗尽原因与「恢复调度」按钮；`node --check web/app.js` 通过，无头浏览器渲染的 DOM 含两种模式按钮、优先级徽标与耗尽状态，界面预览见 [账号页多账号模式](docs/account-modes.png)（离线演示账号，非真实账号）。真实双账号的切换与上游额度耗尽的真机表现未实测（本地只有单个 Trae 账号），行为由离线夹具覆盖；Docker 运行边界不变。
+
+## 多账号自动接管的容错补全（2026-11-30）
+
+线上反馈「某个账号积分耗尽后没有切到下一个账号」。复核发现切换只识别 SSE `event: error` 顶层 `code: 1005`；真实上游可能把额度错误放在 HTTP 200 的纯 JSON 体、HTTP 403 的 JSON 体、`error` / `data` 嵌套对象或 `done` 事件里，这些形态此前只会返回 502 且不切换。
+
+- `errorCode` / `errorMessage` 递归提取 `code` / `message`，兼容字符串数字和 `error`、`data`、`result`、`Data`、`Result` 包装。
+- 非 200 响应解析 JSON 体并保留 status + code + message；HTTP 200 的非 SSE 纯 JSON 体同样按失败处理；`done` 事件携带已知错误码（1001/1005/4001/4008/4011/429）视为失败；内容事件带 `error` 字段也视为失败。
+- 切换策略：额度（1005 / 402）与鉴权（401 / 1001）标记账号并改投下一个；未识别的上游拒绝在尚未输出任何内容时也改投下一个账号但不标记；限流（429 / 4008 / 4011）、请求错误（4001）与首事件超时不切换。
+- 每次失败记录时间、HTTP 状态、上游 code 与 message 到内存，账号卡片和 `/admin/state` 的 `last_failure` 暴露该详情；日志新增 `account switch from=… status=… code=… reason=…`。
+
+新增 2 项测试（含 5 个上游形态子用例，`TestFailoverRetriesOnQuotaErrorShapes`、`TestRateLimitDoesNotSwitchAccounts`），完整套件 **58 项**，`go test -race ./...` 通过，`gofmt -l .`、`go vet ./...`、`node --check web/app.js` 通过。
+
+未验证边界：真实账号额度耗尽时的上游报文仍未抓取，形态覆盖依据参考实现与离线夹具；部署后可在账号卡片「上次上游失败」中核对实际 status/code，若仍是未记录形态，该字段即为补判依据。

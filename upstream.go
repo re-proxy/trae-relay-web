@@ -278,23 +278,103 @@ func (e *UpstreamError) Error() string {
 	}
 }
 
-// upstreamText returns the start of a failure body, preferring its message field.
-func upstreamText(r io.Reader) string {
-	data, _ := io.ReadAll(io.LimitReader(r, 512))
+// errorCode reads the business error code from the shapes upstream uses: a bare
+// code, an error object, or a nested data/result wrapper.
+func errorCode(m M) int { return errorCodeDepth(m, 0) }
+
+func errorCodeDepth(m M, depth int) int {
+	if depth > 3 {
+		return 0
+	}
+	for _, key := range []string{"code", "error_code", "status_code", "err_code"} {
+		if _, ok := m[key]; ok {
+			if n := int(number(m, key, 0)); n != 0 {
+				return n
+			}
+		}
+	}
+	for _, key := range []string{"error", "data", "result", "Data", "Result"} {
+		if inner := obj(m[key]); len(inner) > 0 {
+			if n := errorCodeDepth(inner, depth+1); n != 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+// errorMessage reads the human text that belongs to a failure payload.
+func errorMessage(m M) string { return errorMessageDepth(m, 0) }
+
+func errorMessageDepth(m M, depth int) string {
+	if depth > 3 {
+		return ""
+	}
+	for _, key := range []string{"message", "msg", "error_msg", "error_description"} {
+		if s := str(m, key); s != "" {
+			return s
+		}
+	}
+	for _, key := range []string{"error", "data", "result"} {
+		switch value := m[key].(type) {
+		case string:
+			if value != "" {
+				return value
+			}
+		case map[string]any:
+			if s := errorMessageDepth(value, depth+1); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// knownFailureCode lists the upstream business codes that always mean failure,
+// so a completion event carrying one can be rejected without mistaking an
+// HTTP-style success marker for an error.
+func knownFailureCode(code int) bool {
+	switch code {
+	case 1001, 1005, 4001, 4008, 4011, 429:
+		return true
+	}
+	return false
+}
+
+// upstreamResponseError keeps the status plus any JSON code/message so an
+// exhausted-quota reply is recognised even when it arrives as an HTTP error
+// instead of an SSE error event.
+func upstreamResponseError(resp *http.Response) error {
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	code, message := 0, ""
 	var m M
 	if json.Unmarshal(data, &m) == nil {
-		if s := str(m, "message"); s != "" {
-			return s
-		}
-		if s := str(obj(m["error"]), "message"); s != "" {
-			return s
+		code, message = errorCode(m), errorMessage(m)
+	}
+	if message == "" {
+		message = strings.TrimSpace(string(data))
+		if len(message) > 200 {
+			message = message[:200]
 		}
 	}
-	s := strings.TrimSpace(string(data))
-	if len(s) > 200 {
-		s = s[:200]
+	return &UpstreamError{Status: resp.StatusCode, Code: code, Message: message}
+}
+
+// upstreamStatus and upstreamCode expose the transport facts for logs.
+func upstreamStatus(e error) int {
+	var u *UpstreamError
+	if errors.As(e, &u) {
+		return u.Status
 	}
-	return s
+	return 0
+}
+
+func upstreamCode(e error) int {
+	var u *UpstreamError
+	if errors.As(e, &u) {
+		return u.Code
+	}
+	return 0
 }
 
 func (a *App) runUpstream(ctx context.Context, acc Account, body M, sink func(Event) error) (Result, error) {
@@ -343,7 +423,7 @@ func (a *App) streamOnce(ctx context.Context, acc Account, host, payload, sessio
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return result, false, &UpstreamError{Status: resp.StatusCode, Message: upstreamText(resp.Body)}
+		return result, false, upstreamResponseError(resp)
 	}
 	// The reference relay bounds the wait for the first stream event separately
 	// from the whole request, because a throttled account can hold the connection
@@ -354,12 +434,25 @@ func (a *App) streamOnce(ctx context.Context, acc Account, host, payload, sessio
 		cancel()
 	})
 	defer timer.Stop()
+	// A quota rejection sometimes arrives as a plain JSON body with HTTP 200
+	// instead of an SSE error event; recognise it before parsing the stream.
+	reader := bufio.NewReader(resp.Body)
+	if head, err := reader.Peek(1); err == nil && head[0] == '{' {
+		raw, _ := io.ReadAll(io.LimitReader(reader, 4096))
+		var body M
+		if json.Unmarshal(raw, &body) == nil {
+			if code := errorCode(body); code != 0 {
+				return result, false, &UpstreamError{Status: 200, Code: code, Message: errorMessage(body)}
+			}
+		}
+		return result, false, errors.New("upstream_closed_without_done")
+	}
 	tools := map[int]ToolCall{}
 	total := 0
 	wireBytes := 0
 	done := false
 	emitted := false
-	e = parseSSE(resp.Body, func(event, data string) error {
+	e = parseSSE(reader, func(event, data string) error {
 		timer.Stop()
 		wireBytes += len(data)
 		if wireBytes > 48<<20 {
@@ -376,8 +469,13 @@ func (a *App) streamOnce(ctx context.Context, acc Account, host, payload, sessio
 		}
 		switch event {
 		case "error":
-			return &UpstreamError{Code: int(number(m, "code", 0)), Message: str(m, "message")}
+			return &UpstreamError{Status: 200, Code: errorCode(m), Message: errorMessage(m)}
 		case "done":
+			// Some rejections ride on the completion event instead of an error
+			// event, so a business code there still has to fail the request.
+			if code := errorCode(m); knownFailureCode(code) {
+				return &UpstreamError{Status: 200, Code: code, Message: errorMessage(m)}
+			}
 			done = true
 			if f := str(m, "finish_reason"); f != "" {
 				result.Finish = f
@@ -393,6 +491,9 @@ func (a *App) streamOnce(ctx context.Context, acc Account, host, payload, sessio
 			}
 			return nil
 		case "output", "message", "text", "":
+			if len(obj(m["error"])) > 0 || str(m, "error") != "" {
+				return &UpstreamError{Status: 200, Code: errorCode(m), Message: errorMessage(m)}
+			}
 			for _, raw := range list(m["tool_calls"]) {
 				t := obj(raw)
 				idx := int(number(t, "index", 0))

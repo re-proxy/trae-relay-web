@@ -49,6 +49,8 @@ curl http://127.0.0.1:8317/v1/responses \
   - **耗尽后切换**（`failover`，默认）：按账号保存顺序（即管理页的优先级）优先使用第一个账号；并发占满或仍在最小间隔内时才会用到下一个。上游返回 code 1005 或凭据刷新/鉴权失败时，把这一个账号标记为「积分耗尽 / 凭据失效」；如果此时还没向客户端发出任何事件，同一请求自动改投下一个账号，客户端仍然拿到正常结果。标记会持久化，后续请求跳过该账号，直到余额查询显示有积分、重新授权或手动「恢复调度」。若所有账号都被标记，池仍会按顺序尝试一次，让客户端看到账号自身的 403 / 401，而不是笼统的池错误。
   - **负载均衡**（`balance`）：每次请求在全部启用账号间轮流分配；`RELAY_ACCOUNT_SELECT=credits` 时改为按最近一次余额查询的剩余积分降序。适合把并发摊到多个账号上。
   - 两种模式都受 `RELAY_MAX_CONCURRENT` 限制，都满（或在最小间隔内）时最多排队 `RELAY_ACCOUNT_QUEUE_MS`，超时才返回 `503 account_concurrency_limit`。没有启用账号返回 `503 no_enabled_account`。已经标记耗尽的账号不参与轮换，只有全部标记时才作为兜底。
+  - 额度/凭据错误按上游实际形态识别：SSE `event: error`（code 可为字符串，也可嵌在 `error` / `data` / `result` 里）、非 200 的 JSON 体、HTTP 200 的纯 JSON 体、`done` 事件携带已知错误码（1001/1005/4001/4008/4011/429），以及内容事件里的 `error` 字段。未识别的上游拒绝在尚未向客户端发出内容时也会改投下一个账号，但**不标记**账号；限流（429/4008/4011）、请求错误（4001）和首事件超时不切换，避免放大问题。
+  - 失败详情（时间、HTTP 状态、上游 code、message）保留在内存中，账号卡片显示「上次上游失败」，并出现在 `/admin/state` 的 `last_failure`；日志打印 `account switch from=… status=… code=… reason=…`，便于确认接管原因。
 - 限流（code 429 / 4008 / 4011）不触发切换，也不标记账号，避免把短暂限流当成额度耗尽；请求按原语义返回 429。
 - `/v1/models` 合并所有启用账号的目录（按 id 去重），单个账号目录拉取失败不影响其他账号；生成请求使用所选账号自己的目录解析模型。
 - 不实现严格 JSON Schema、采样参数、seed、n、max_tokens / max_output_tokens 控制，以及 hosted web/file search、code interpreter、Files/PDF、音频、Embeddings、Images、Realtime、Batch。`background:true` 和不支持的内容/工具类型会被拒绝；其余部分未知参数会被忽略。需要严格 OpenAI 语义的客户端请先验证。

@@ -426,12 +426,68 @@ func exhaustionReason(e error) string {
 		return ""
 	}
 	switch {
-	case u.Code == 1005 || u.Cause == "upstream_insufficient_quota":
+	case u.Code == 1005 || u.Cause == "upstream_insufficient_quota" || u.Status == 402:
 		return "quota_exhausted"
 	case u.Code == 1001 || u.Status == 401 || u.Cause == "upstream_authentication_failed":
 		return "auth_failed"
 	}
 	return ""
+}
+
+// noteFailure keeps the latest upstream failure per account so the console can
+// explain why traffic moved on without reading server logs.
+func (a *App) noteFailure(id string, e error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failures == nil {
+		a.failures = map[string]M{}
+	}
+	a.failures[id] = M{"at": time.Now().UTC(), "status": upstreamStatus(e), "code": upstreamCode(e), "message": failureText(e)}
+}
+
+// lastFailure returns the retained failure detail for one account.
+func (a *App) lastFailure(id string) M {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.failures[id]
+}
+
+func failureText(e error) string {
+	var u *UpstreamError
+	if !errors.As(e, &u) {
+		text := e.Error()
+		if len(text) > 200 {
+			text = text[:200]
+		}
+		return text
+	}
+	if u.Message != "" {
+		if len(u.Message) > 200 {
+			return u.Message[:200]
+		}
+		return u.Message
+	}
+	return u.Error()
+}
+
+// retryableFailure reports failures that another account may not reproduce even
+// though this one is not marked exhausted: an unrecognised upstream rejection or
+// a stream that closed before producing anything. Rate limits and
+// request-shaped errors stay with the account so a bad payload or a brief
+// throttle is not multiplied across the pool.
+func retryableFailure(e error) bool {
+	var u *UpstreamError
+	if !errors.As(e, &u) {
+		return e.Error() == "upstream_closed_without_done"
+	}
+	if u.Cause == "upstream_first_event_timeout" {
+		return false
+	}
+	switch {
+	case u.Code == 4001 || u.Code == 429 || u.Code == 4008 || u.Code == 4011 || u.Status == 429:
+		return false
+	}
+	return true
 }
 
 // parseStops validates the client's stop sequences so a rejection happens
@@ -678,6 +734,7 @@ func (a *App) chat(w http.ResponseWriter, r *http.Request, responses bool) {
 			accepted = true
 			break
 		}
+		a.noteFailure(prep.acc.ID, lastErr)
 		reason := exhaustionReason(lastErr)
 		if reason != "" {
 			if _, e := a.store.markExhausted(prep.acc.ID, reason); e != nil {
@@ -685,9 +742,16 @@ func (a *App) chat(w http.ResponseWriter, r *http.Request, responses bool) {
 			}
 		}
 		// Part of the reply already reached the client; a retry would corrupt it.
-		if d.started || reason == "" || !a.untried(tried) {
+		if d.started || !a.untried(tried) {
 			break
 		}
+		if reason == "" && !retryableFailure(lastErr) {
+			break
+		}
+		if reason == "" {
+			reason = "upstream_rejected"
+		}
+		log.Printf("account switch from=%s status=%d code=%d reason=%s", prep.acc.ID, upstreamStatus(lastErr), upstreamCode(lastErr), reason)
 	}
 	_ = a.store.record(Usage{Time: time.Now(), Model: modelID, Account: accountID, Tokens: result.Usage, Success: accepted, DurationMS: time.Since(started).Milliseconds()})
 	if accepted {

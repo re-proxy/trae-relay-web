@@ -814,6 +814,89 @@ func TestFailoverRetriesOnQuotaAndMarksExhausted(t *testing.T) {
 	}
 }
 
+func TestFailoverRetriesOnQuotaErrorShapes(t *testing.T) {
+	cases := []struct {
+		name   string
+		reply  func(w http.ResponseWriter)
+		marked bool
+	}{
+		{"json body with http 200", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"code":1005,"message":"insufficient credits"}`)
+		}, true},
+		{"http 403 with code", func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"code":1005,"message":"no quota left"}`)
+		}, true},
+		{"nested error event", func(w http.ResponseWriter) {
+			fmt.Fprint(w, "event: error\ndata: {\"error\":{\"code\":1005,\"message\":\"quota drained\"}}\n\n")
+		}, true},
+		{"quota code on done event", func(w http.ResponseWriter) {
+			fmt.Fprint(w, "event: done\ndata: {\"code\":1005,\"message\":\"no quota left\"}\n\n")
+		}, true},
+		{"unrecognised error event", func(w http.ResponseWriter) {
+			fmt.Fprint(w, "event: error\ndata: {\"code\":9999,\"message\":\"unexpected\"}\n\n")
+		}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a := testAppConfig(t, Config{})
+			addAccount(t, a, "primary", nil, poolModels("test-model"))
+			addAccount(t, a, "secondary", nil, poolModels("test-model"))
+			var secondary atomic.Int32
+			reply := c.reply
+			fixture(t, a, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") == "Cloud-IDE-JWT TOKEN_primary" {
+					reply(w)
+					return
+				}
+				secondary.Add(1)
+				fmt.Fprint(w, "event: output\ndata: {\"content\":\"served by secondary\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n")
+			})
+			w := request(a, "POST", "/v1/chat/completions", chatBody(false), a.store.apiKey(), nil)
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "served by secondary") || secondary.Load() != 1 {
+				t.Fatalf("no failover: %d %s", w.Code, w.Body.String())
+			}
+			acc, ok := a.store.find("primary")
+			if !ok {
+				t.Fatal("primary account missing")
+			}
+			if c.marked && (!acc.Exhausted || acc.ExhaustReason != "quota_exhausted") {
+				t.Fatalf("expected a quota mark: %+v", acc)
+			}
+			if !c.marked && acc.Exhausted {
+				t.Fatalf("unexpected mark: %+v", acc)
+			}
+			failure := a.lastFailure("primary")
+			if len(failure) == 0 {
+				t.Fatal("failure detail not retained")
+			}
+			if c.marked && number(failure, "code", 0) != 1005 {
+				t.Fatalf("wrong failure code: %v", failure)
+			}
+		})
+	}
+}
+
+func TestRateLimitDoesNotSwitchAccounts(t *testing.T) {
+	a := testAppConfig(t, Config{})
+	addAccount(t, a, "primary", nil, poolModels("test-model"))
+	addAccount(t, a, "secondary", nil, poolModels("test-model"))
+	var secondary atomic.Int32
+	fixture(t, a, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "Cloud-IDE-JWT TOKEN_primary" {
+			fmt.Fprint(w, "event: error\ndata: {\"code\":4011,\"message\":\"too many requests\"}\n\n")
+			return
+		}
+		secondary.Add(1)
+		fmt.Fprint(w, "event: output\ndata: {\"content\":\"unexpected\"}\n\nevent: done\ndata: {}\n\n")
+	})
+	w := request(a, "POST", "/v1/chat/completions", chatBody(false), a.store.apiKey(), nil)
+	if w.Code != 429 || secondary.Load() != 0 {
+		t.Fatalf("rate limit switched accounts: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestFailoverFallsBackWhenEveryAccountIsExhausted(t *testing.T) {
 	a := testAppConfig(t, Config{})
 	addAccount(t, a, "only", nil, poolModels("test-model"))
