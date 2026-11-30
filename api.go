@@ -470,24 +470,43 @@ func failureText(e error) string {
 	return u.Error()
 }
 
-// retryableFailure reports failures that another account may not reproduce even
-// though this one is not marked exhausted: an unrecognised upstream rejection or
-// a stream that closed before producing anything. Rate limits and
-// request-shaped errors stay with the account so a bad payload or a brief
-// throttle is not multiplied across the pool.
+// retryableFailure reports failures that another account may survive. The goal
+// is availability, so throttling, timeouts and unrecognised upstream rejections
+// all try the next account; only a request-shaped rejection (code 4001) stays
+// with the account because every account would reject the same payload.
 func retryableFailure(e error) bool {
 	var u *UpstreamError
 	if !errors.As(e, &u) {
 		return e.Error() == "upstream_closed_without_done"
 	}
-	if u.Cause == "upstream_first_event_timeout" {
+	return u.Code != 4001
+}
+
+// rateLimited reports the throttling codes that deserve a cooldown but not an
+// exhaustion mark.
+func rateLimited(e error) bool {
+	var u *UpstreamError
+	if !errors.As(e, &u) {
 		return false
+	}
+	return u.Code == 429 || u.Code == 4008 || u.Code == 4011 || u.Status == 429
+}
+
+// failureLabel names a failure for the switch log.
+func failureLabel(e error) string {
+	var u *UpstreamError
+	if !errors.As(e, &u) {
+		return "upstream_rejected"
 	}
 	switch {
-	case u.Code == 4001 || u.Code == 429 || u.Code == 4008 || u.Code == 4011 || u.Status == 429:
-		return false
+	case rateLimited(e):
+		return "rate_limited"
+	case u.Cause == "upstream_first_event_timeout":
+		return "first_event_timeout"
+	case u.Cause != "":
+		return u.Cause
 	}
-	return true
+	return "upstream_rejected"
 }
 
 // parseStops validates the client's stop sequences so a rejection happens
@@ -731,10 +750,15 @@ func (a *App) chat(w http.ResponseWriter, r *http.Request, responses bool) {
 		result, lastErr = a.streamReply(ctx, prep, d, messages, body, responses, stopFilter{stops: stops})
 		a.release(prep.acc.ID)
 		if lastErr == nil {
+			a.clearCooldown(prep.acc.ID)
 			accepted = true
 			break
 		}
 		a.noteFailure(prep.acc.ID, lastErr)
+		label := failureLabel(lastErr)
+		if label == "rate_limited" {
+			a.coolDown(prep.acc.ID)
+		}
 		reason := exhaustionReason(lastErr)
 		if reason != "" {
 			if _, e := a.store.markExhausted(prep.acc.ID, reason); e != nil {
@@ -748,10 +772,10 @@ func (a *App) chat(w http.ResponseWriter, r *http.Request, responses bool) {
 		if reason == "" && !retryableFailure(lastErr) {
 			break
 		}
-		if reason == "" {
-			reason = "upstream_rejected"
+		if reason != "" {
+			label = reason
 		}
-		log.Printf("account switch from=%s status=%d code=%d reason=%s", prep.acc.ID, upstreamStatus(lastErr), upstreamCode(lastErr), reason)
+		log.Printf("account switch from=%s status=%d code=%d reason=%s", prep.acc.ID, upstreamStatus(lastErr), upstreamCode(lastErr), label)
 	}
 	_ = a.store.record(Usage{Time: time.Now(), Model: modelID, Account: accountID, Tokens: result.Usage, Success: accepted, DurationMS: time.Since(started).Milliseconds()})
 	if accepted {

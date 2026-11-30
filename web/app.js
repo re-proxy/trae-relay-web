@@ -78,7 +78,7 @@ function fact(label,value,note,cls){const d=el('div');d.append(el('dt',label),el
 
 /* ---------- accounts ---------- */
 const ACCOUNT_MODES=[
-{id:'failover',label:'耗尽后切换',hint:'按下方顺序优先使用第一个账号；它积分耗尽或凭据失效后自动切到下一个，恢复后再回到队首。'},
+{id:'failover',label:'耗尽后切换',hint:'按下方顺序优先使用第一个账号；它积分耗尽、凭据失效或被限流时自动切到下一个，恢复后再回到队首。'},
 {id:'balance',label:'负载均衡',hint:'每次请求在全部启用账号间轮流分发，适合把并发摊到多个账号上。'}
 ];
 function poolMode(){return S&&S.account_mode==='balance'?'balance':'failover';}
@@ -114,6 +114,7 @@ identity.className='identity';identity.append(avatar,title);
 const badges=el('div',undefined,'accountBadges');
 if(failover&&s.accounts.length>1)badges.append(el('span','优先级 '+(index+1),'pill'));
 if(a.exhausted)badges.append(el('span',a.exhaust_reason==='auth_failed'?'凭据失效':'积分耗尽','pill bad'));
+if(a.cooling_until){const until=new Date(a.cooling_until);if(until>new Date()){const badge=el('span','限流冷却','pill');badge.title='上游限流，'+until.toLocaleTimeString()+' 后重新参与轮转';badges.append(badge);}}
 badges.append(el('span',a.enabled?'已启用':'未启用',a.enabled?'pill active':'pill'));
 head.append(identity,badges);card.append(head);
 const facts=el('dl',undefined,'facts');

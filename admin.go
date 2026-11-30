@@ -86,6 +86,12 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 		for id, failure := range a.failures {
 			failures[id] = failure
 		}
+		cooling := map[string]time.Time{}
+		for id, until := range a.cooling {
+			if time.Now().Before(until) {
+				cooling[id] = until
+			}
+		}
 		a.mu.Unlock()
 		a.store.mu.Lock()
 		accounts := []M{}
@@ -93,6 +99,9 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 			entry := M{"id": acc.ID, "name": acc.Name, "enabled": acc.Enabled, "scope": acc.Scope, "tenant_name": acc.TenantName, "expiry": acc.Expiry, "check": acc.Check, "balance": acc.Balance, "checkin_day": acc.CheckinDay, "checkin_result": acc.CheckinResult, "checkin_off": acc.CheckinOff, "exhausted": acc.Exhausted, "exhaust_reason": acc.ExhaustReason, "exhausted_at": acc.ExhaustedAt}
 			if failure, ok := failures[acc.ID]; ok {
 				entry["last_failure"] = failure
+			}
+			if until, ok := cooling[acc.ID]; ok {
+				entry["cooling_until"] = until.UTC()
 			}
 			accounts = append(accounts, entry)
 		}

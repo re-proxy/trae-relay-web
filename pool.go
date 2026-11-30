@@ -21,6 +21,9 @@ const (
 	AccountModeBalance  = "balance"
 )
 
+// accountCooldown is how long a rate-limited account stays behind healthy ones.
+const accountCooldown = 30 * time.Second
+
 var errNoAccount = errors.New("no_enabled_account")
 var errPoolBusy = errors.New("account_concurrency_limit")
 
@@ -78,10 +81,10 @@ func (a *App) reserveSlot(accounts []Account, exclude map[string]bool, mode stri
 	}
 	order := a.accountOrder(accounts, mode)
 	now := time.Now()
-	for _, exhausted := range []bool{false, true} {
+	for rank := 0; rank < 3; rank++ {
 		for _, i := range order {
 			acc := accounts[i]
-			if exclude[acc.ID] || acc.Exhausted != exhausted {
+			if exclude[acc.ID] || a.accountRank(acc, now) != rank {
 				continue
 			}
 			if a.busy[acc.ID] >= a.cfg.Concurrency {
@@ -101,6 +104,39 @@ func (a *App) reserveSlot(accounts []Account, exclude map[string]bool, mode stri
 		}
 	}
 	return Account{}, false
+}
+
+// accountRank orders candidates: healthy accounts first, then accounts cooling
+// down after a rate limit, then accounts marked exhausted. Lower ranks keep
+// regular traffic away from a fresh 429, while the last rank still lets a fully
+// drained or fully throttled pool try one account so the client sees the
+// account's own upstream error.
+func (a *App) accountRank(acc Account, now time.Time) int {
+	if acc.Exhausted {
+		return 2
+	}
+	if until, ok := a.cooling[acc.ID]; ok && now.Before(until) {
+		return 1
+	}
+	return 0
+}
+
+// coolDown keeps a rate-limited account out of normal rotation for a short
+// window so following requests do not each pay for the same 429.
+func (a *App) coolDown(id string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cooling == nil {
+		a.cooling = map[string]time.Time{}
+	}
+	a.cooling[id] = time.Now().Add(accountCooldown)
+}
+
+// clearCooldown returns an account to normal rotation after a success.
+func (a *App) clearCooldown(id string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.cooling, id)
 }
 
 // accountOrder lists the enabled accounts in the order the chosen mode tries

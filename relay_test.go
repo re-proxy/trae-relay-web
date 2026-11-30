@@ -878,22 +878,59 @@ func TestFailoverRetriesOnQuotaErrorShapes(t *testing.T) {
 	}
 }
 
-func TestRateLimitDoesNotSwitchAccounts(t *testing.T) {
+func TestRateLimitSwitchesAccounts(t *testing.T) {
 	a := testAppConfig(t, Config{})
 	addAccount(t, a, "primary", nil, poolModels("test-model"))
 	addAccount(t, a, "secondary", nil, poolModels("test-model"))
-	var secondary atomic.Int32
+	var primary, secondary atomic.Int32
 	fixture(t, a, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == "Cloud-IDE-JWT TOKEN_primary" {
+			primary.Add(1)
 			fmt.Fprint(w, "event: error\ndata: {\"code\":4011,\"message\":\"too many requests\"}\n\n")
 			return
 		}
 		secondary.Add(1)
-		fmt.Fprint(w, "event: output\ndata: {\"content\":\"unexpected\"}\n\nevent: done\ndata: {}\n\n")
+		fmt.Fprint(w, "event: output\ndata: {\"content\":\"served by secondary\"}\n\nevent: done\ndata: {}\n\n")
 	})
 	w := request(a, "POST", "/v1/chat/completions", chatBody(false), a.store.apiKey(), nil)
-	if w.Code != 429 || secondary.Load() != 0 {
-		t.Fatalf("rate limit switched accounts: %d %s", w.Code, w.Body.String())
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "served by secondary") || secondary.Load() != 1 {
+		t.Fatalf("rate limit did not switch: %d %s", w.Code, w.Body.String())
+	}
+	acc, _ := a.store.find("primary")
+	if acc.Exhausted || acc.ExhaustReason != "" {
+		t.Fatalf("rate limit marked the account exhausted: %+v", acc)
+	}
+	if failure := a.lastFailure("primary"); number(failure, "code", 0) != 4011 {
+		t.Fatalf("failure detail missing: %v", failure)
+	}
+	// The throttle is temporary, so the account cools down instead of being
+	// skipped forever, and the next request avoids it while the window lasts.
+	next, e := a.pick(context.Background(), nil)
+	if e != nil || next.ID != "secondary" {
+		t.Fatalf("cooling account still preferred: %v %v", next.ID, e)
+	}
+	a.release(next.ID)
+	if primary.Load() != 1 {
+		t.Fatalf("throttled account retried immediately: %d", primary.Load())
+	}
+}
+
+func TestCoolingAccountsRemainLastResort(t *testing.T) {
+	a := testAppConfig(t, Config{Concurrency: 2})
+	addAccount(t, a, "primary", nil, poolModels("m1"))
+	addAccount(t, a, "secondary", nil, poolModels("m1"))
+	a.coolDown("primary")
+	a.coolDown("secondary")
+	if next, e := a.pick(context.Background(), nil); e != nil || next.ID != "primary" {
+		t.Fatalf("throttled pool refused to serve: %v %v", next.ID, e)
+	}
+	// Once its window passes the account is a normal candidate again.
+	a.mu.Lock()
+	a.cooling["primary"] = time.Now().Add(-time.Second)
+	a.mu.Unlock()
+	a.release("primary")
+	if next, e := a.pick(context.Background(), nil); e != nil || next.ID != "primary" {
+		t.Fatalf("cooling window did not expire: %v %v", next.ID, e)
 	}
 }
 
