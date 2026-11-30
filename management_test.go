@@ -405,8 +405,16 @@ func TestModelProbeReportsFailureAndFailsOver(t *testing.T) {
 	if out["ok"] != true || str(out, "account") != "secondary" {
 		t.Fatalf("probe did not fail over: %s", w.Body.String())
 	}
-	if acc, _ := a.store.find("primary"); !acc.Exhausted {
-		t.Fatalf("probe did not record the drained account: %+v", acc)
+	// Probing is diagnostic only: a failed attempt must not drain or cool an
+	// account, otherwise one click could mark the whole pool exhausted.
+	if acc, _ := a.store.find("primary"); acc.Exhausted || acc.ExhaustReason != "" {
+		t.Fatalf("probe mutated the pool: %+v", acc)
+	}
+	a.mu.Lock()
+	_, cooling := a.cooling["primary"]
+	a.mu.Unlock()
+	if cooling {
+		t.Fatal("probe cooled an account")
 	}
 
 	// A pool that only has the drained account reports the upstream reason.
@@ -433,5 +441,69 @@ func TestModelProbeUnknownModel(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
 	if w.Code != 200 || out["ok"] != false || str(out, "error") != "model_not_available" {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestModelProbeFailureLeavesEveryAccountUsable(t *testing.T) {
+	a := testAppConfig(t, Config{})
+	addAccount(t, a, "primary", nil, poolModels("test-model"))
+	addAccount(t, a, "secondary", nil, poolModels("test-model"))
+	cookie := adminCookie(t, a)
+	fixture(t, a, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "event: error\ndata: {\"code\":1005,\"message\":\"no quota left\"}\n\n")
+	})
+	w := request(a, "POST", "/admin/model/test", M{"id": "test-model"}, "", cookie)
+	var out M
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 || out["ok"] != false || str(out, "error") != "upstream_insufficient_quota" {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	attempts := list(out["attempts"])
+	if len(attempts) != 2 {
+		t.Fatalf("expected both accounts to be tried: %s", w.Body.String())
+	}
+	for _, raw := range attempts {
+		if str(obj(raw), "code") != "upstream_insufficient_quota" || str(obj(raw), "account") == "" {
+			t.Fatalf("missing attempt detail: %s", w.Body.String())
+		}
+	}
+	for _, id := range []string{"primary", "secondary"} {
+		if acc, _ := a.store.find(id); acc.Exhausted {
+			t.Fatalf("probe marked %s exhausted: %+v", id, acc)
+		}
+	}
+	if next, e := a.pick(context.Background(), nil); e != nil || next.ID != "primary" {
+		t.Fatalf("pool lost its priority after a failed probe: %v %v", next.ID, e)
+	}
+}
+
+func TestBulkRecoveryClearsEveryMark(t *testing.T) {
+	a := testApp(t)
+	addAccount(t, a, "first", nil, poolModels("m1"))
+	addAccount(t, a, "second", nil, poolModels("m1"))
+	cookie := adminCookie(t, a)
+	for _, id := range []string{"first", "second"} {
+		if ok, e := a.store.markExhausted(id, "quota_exhausted"); e != nil || !ok {
+			t.Fatal(e)
+		}
+	}
+	w := request(a, "POST", "/admin/account", M{"action": "recover-all"}, "", cookie)
+	var out M
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 || number(out, "recovered", 0) != 2 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	for _, id := range []string{"first", "second"} {
+		acc, _ := a.store.find(id)
+		if acc.Exhausted || acc.ExhaustReason != "" || acc.ExhaustedAt != 0 {
+			t.Fatalf("mark survived for %s: %+v", id, acc)
+		}
+	}
+	// A second call is a no-op rather than an error.
+	w = request(a, "POST", "/admin/account", M{"action": "recover-all"}, "", cookie)
+	out = M{}
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 200 || number(out, "recovered", -1) != 0 {
+		t.Fatalf("repeat recovery: %d %s", w.Code, w.Body.String())
 	}
 }

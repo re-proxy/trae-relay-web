@@ -317,6 +317,28 @@ func (s *Store) markExhausted(id, reason string) (bool, error) {
 	return false, nil
 }
 
+// clearAllExhausted returns every marked account to the pool and reports how
+// many marks were removed, so a mistaken mass mark can be undone in one step.
+func (s *Store) clearAllExhausted() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	recovered := 0
+	for i := range s.state.Accounts {
+		acc := &s.state.Accounts[i]
+		if !acc.Exhausted && acc.ExhaustReason == "" && acc.ExhaustedAt == 0 {
+			continue
+		}
+		acc.Exhausted = false
+		acc.ExhaustReason = ""
+		acc.ExhaustedAt = 0
+		recovered++
+	}
+	if recovered == 0 {
+		return 0, nil
+	}
+	return recovered, s.saveLocked()
+}
+
 // clearExhausted returns an account to the pool; ok reports whether it exists.
 func (s *Store) clearExhausted(id string) (bool, error) {
 	s.mu.Lock()

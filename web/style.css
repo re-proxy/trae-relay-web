@@ -98,6 +98,7 @@ code{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace;fo
 .dispatchStats dt{font-size:10.5px;color:#7f8fa3}
 .dispatchStats dd{margin:3px 0 0;font-size:14px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .panelNote{margin:12px 0 0;font-size:11px;line-height:1.6;color:#d3ad7b}
+.panelActions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 .sectionBlock{margin-top:2px}
 .sectionHead{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0 0 12px}
 .sectionHead h2{margin:0;font-size:14px;font-weight:600;letter-spacing:-.2px}

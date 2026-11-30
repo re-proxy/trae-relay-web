@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -42,12 +41,13 @@ func (a *App) probeModelAPI(w http.ResponseWriter, r *http.Request) {
 func (a *App) probeModel(ctx context.Context, id string) M {
 	started := time.Now()
 	tried := map[string]bool{}
+	attempts := []M{}
 	var lastErr error = errors.New("model_not_available")
 	for {
 		acc, e := a.pick(ctx, tried)
 		if e != nil {
 			if len(tried) == 0 {
-				return probeUnavailable(e, started)
+				return probeUnavailable(e, started, attempts)
 			}
 			break
 		}
@@ -56,6 +56,7 @@ func (a *App) probeModel(ctx context.Context, id string) M {
 		if prepErr != nil {
 			a.release(acc.ID)
 			lastErr = prepErr
+			attempts = append(attempts, probeAttempt(acc, prepErr))
 			if clientFacing || !a.untried(tried) {
 				break
 			}
@@ -74,39 +75,37 @@ func (a *App) probeModel(ctx context.Context, id string) M {
 			if len(text) > 80 {
 				text = text[:80]
 			}
-			return M{"ok": true, "model": prep.model.ID, "account": prep.acc.Name, "latency_ms": time.Since(started).Milliseconds(), "reply": text, "finish": result.Finish, "usage": result.Usage}
+			return M{"ok": true, "model": prep.model.ID, "account": prep.acc.Name, "latency_ms": time.Since(started).Milliseconds(), "reply": text, "finish": result.Finish, "usage": result.Usage, "attempts": attempts}
 		}
-		// A probe behaves like real traffic: it marks exhausted accounts and
-		// cools throttled ones so the console reflects what it just learned.
-		a.noteFailure(prep.acc.ID, runErr)
-		reason := exhaustionReason(runErr)
-		if failureLabel(runErr) == "rate_limited" {
-			a.coolDown(prep.acc.ID)
-		}
-		if reason != "" {
-			if _, err := a.store.markExhausted(prep.acc.ID, reason); err != nil {
-				log.Printf("storage error: %v", err)
-			}
-		}
+		// A probe only observes. Marking exhausted accounts or cooling throttled
+		// ones here would let one click drain the whole pool over a model-specific
+		// rejection, so the probe reports the failures instead of acting on them.
 		lastErr = runErr
-		if !a.untried(tried) || (reason == "" && !retryableFailure(runErr)) {
+		attempts = append(attempts, probeAttempt(prep.acc, runErr))
+		if !a.untried(tried) || !retryableFailure(runErr) {
 			break
 		}
 	}
-	return probeUnavailable(lastErr, started)
+	return probeUnavailable(lastErr, started, attempts)
 }
 
-func probeUnavailable(e error, started time.Time) M {
+// probeAttempt describes one account's rejection for the console.
+func probeAttempt(acc Account, e error) M {
+	status, kind, code, message := upstreamFailure(e)
+	return M{"account": acc.Name, "status": status, "kind": kind, "code": code, "message": message}
+}
+
+func probeUnavailable(e error, started time.Time, attempts []M) M {
 	if errors.Is(e, errNoAccount) {
-		return probeFailure("no_enabled_account", "没有启用的账号", started)
+		return probeFailure("no_enabled_account", "没有启用的账号", started, attempts)
 	}
 	if errors.Is(e, errPoolBusy) || errors.Is(e, context.DeadlineExceeded) || errors.Is(e, context.Canceled) {
-		return probeFailure("probe_timeout", "没有可用账号在限定时间内完成测试", started)
+		return probeFailure("probe_timeout", "没有可用账号在限定时间内完成测试", started, attempts)
 	}
 	status, kind, code, message := upstreamFailure(e)
-	return M{"ok": false, "error": code, "status": status, "kind": kind, "message": message, "latency_ms": time.Since(started).Milliseconds()}
+	return M{"ok": false, "error": code, "status": status, "kind": kind, "message": message, "latency_ms": time.Since(started).Milliseconds(), "attempts": attempts}
 }
 
-func probeFailure(code, message string, started time.Time) M {
-	return M{"ok": false, "error": code, "status": 0, "kind": "probe_error", "message": message, "latency_ms": time.Since(started).Milliseconds()}
+func probeFailure(code, message string, started time.Time, attempts []M) M {
+	return M{"ok": false, "error": code, "status": 0, "kind": "probe_error", "message": message, "latency_ms": time.Since(started).Milliseconds(), "attempts": attempts}
 }

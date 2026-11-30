@@ -125,6 +125,16 @@ else if(state.enabled.length===1)note='只启用了一个账号，两种模式�
 else if(!state.healthy.length)note=state.cooling? '所有账号正在限流冷却，新请求会直接使用其中一个，不会等待。' : '所有启用账号都已标记耗尽，请求仍会按顺序尝试并返回账号自身的错误。';
 else if(state.drained)note='已耗尽的账号排在最后兜底，恢复余额或点「恢复调度」后回到轮转。';
 if(note)box.append(el('p',note,'panelNote'));
+if(state.drained){
+const actions=el('div',undefined,'panelActions');
+actions.append(button('清除 '+state.drained+' 个耗尽标记',async()=>{
+if(!confirm('清除这 '+state.drained+' 个账号的「耗尽」标记？它们会立即重新参与转发，若余额仍为 0 会被再次标记。'))return;
+const r=await api('account',{action:'recover-all'});
+await refresh();
+notice('已恢复 '+r.recovered+' 个账号');
+},'ghost'));
+box.append(actions);
+}
 return box;
 }
 function accountsPage(page){
@@ -444,7 +454,8 @@ probe.textContent='测试中…';probe.className='probe';
 try{
 const r=await api('model/test',{id:m.id});
 const ok=r.ok===true,code=r.code||r.error||'probe_failed';
-const detail=ok?[r.account?'账号 '+r.account:'',r.reply||''].filter(Boolean).join(' · '):[r.message||'',r.account?'账号 '+r.account:''].filter(Boolean).join(' · ');
+const tried=(r.attempts||[]).map(item=>item.account+' '+item.code).join(' · ');
+const detail=(ok?[r.account?'账号 '+r.account:'',r.reply||'']:[r.message||'',r.account?'账号 '+r.account:'']).concat(tried?['尝试 '+tried]:[]).filter(Boolean).join(' · ');
 const state={ok,text:ok?'可用 · '+fmt(r.latency_ms)+' ms':'不可用 · '+code,detail};
 modelProbes.set(m.id,state);
 probe.textContent=state.text;probe.className='probe'+(ok?'':' bad');probe.title=detail;

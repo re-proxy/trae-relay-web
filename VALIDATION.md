@@ -298,7 +298,7 @@ Responses 会话缓存改为按响应 id 保存（不再拼账号 id），多账
 模型页每行新增「测试」：用一条固定的最小提示 `Reply with the single word OK.` 走正常账号池与模型解析发一次真实生成，确认模型能产出内容，而不只是目录里存在。
 
 - 接口 `POST /admin/model/test`（管理 Cookie、JSON、同源），请求 `{"id":"上游模型 ID"}`；始终返回 200，用 `ok` 表示结果，附带 `latency_ms`、`account`、`reply`（截断 80 字节）、`finish`、`usage`；失败返回 `error`/`code`/`status`/`message`。
-- 与真实流量同规则：失败会记录「上次上游失败」，额度/鉴权失败标记账号，限流冷却 30 秒，并在池内改投下一个账号；因此自检也可作为账号池探针。提示词不经过客户端 API，不写入使用记录。
+- 只做诊断：不标记耗尽、不冷却账号、不写入「上次上游失败」，仅在 `attempts` 中逐个列出失败账号与上游 code。提示词不经过客户端 API，不写入使用记录。（初版曾在失败时标记账号，随后修复，见下文。）
 - 允许测试已停用的模型（便于先验证再启用）；未知模型返回 `model_not_available`。同时最多 2 个自检（超出返回 `429 probe_busy`），整体 45 秒超时。
 - 控制台在行内显示「可用 · N ms」或「不可用 · 上游 code」，悬停显示接管账号与回复片段/上游错误；结果在轮询重绘后保留，退出登录清空。
 
@@ -309,3 +309,16 @@ Responses 会话缓存改为按响应 id 保存（不再拼账号 id），多账
 - `TestModelProbeUnknownModel`：目录中不存在的模型返回 `ok:false`、`error=model_not_available`。
 
 未验证边界：自检仍会消耗真实额度，尚未在真实账号上测量单次消耗；`reply` 与 `usage` 由上游返回，夹具覆盖不代表所有模型的实际首字延迟。
+
+## 自检误标记耗尽修复（2026-11-30）
+
+反馈：点一次模型「测试」，失败后整池账号都被标成额度耗尽。原因是初版自检复用了真实流量的失败处理，逐账号重试时把每个返回 1005 的账号都写入了持久化的耗尽标记；而模型级拒绝（例如该模型对该账号不可用）并不代表账号积分耗尽，一次点击就把池子清空。
+
+- 自检改为纯观察：不再调用 `noteFailure`、`coolDown`、`markExhausted`，失败只落在响应的 `attempts`（账号名 + code + message）里，控制台悬停可见。
+- 池内仍会继续尝试下一个账号以判断模型到底可用不可用，但顺序与优先级不受影响。
+- 新增 `POST /admin/account` 的 `recover-all` 动作与调度面板「清除 N 个耗尽标记」按钮，一次性撤销误标记（返回 `recovered` 数量，重复调用为 0）。
+- 真实流量（chat / responses）仍按额度与鉴权失败标记账号；限流只冷却，不标记。
+
+新增 `TestModelProbeFailureLeavesEveryAccountUsable`（两个账号都返回 1005 时，自检失败但两个账号都未被标记、优先级不变）与 `TestBulkRecoveryClearsEveryMark`（批量恢复数量、标记与时间戳清零、重复调用返回 0），并把 `TestModelProbeReportsFailureAndFailsOver` 的断言改为「失败账号不得被标记或冷却」。完整套件 **65 项**，`go test -race ./...`、`gofmt -l .`、`go vet ./...`、`node --check web/app.js` 通过。
+
+未验证边界：模型级额度拒绝与账号级耗尽的差异仍依赖上游 code，无法从单次响应区分；因此自检保持只读，由人工判断是否恢复或停用账号。

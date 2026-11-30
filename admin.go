@@ -240,6 +240,14 @@ func (a *App) admin(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, 200, M{"ok": true})
 			return
+		case "recover-all":
+			recovered, e := a.store.clearAllExhausted()
+			if e != nil {
+				fail(w, 500, "storage_write_failed")
+				return
+			}
+			writeJSON(w, 200, M{"ok": true, "recovered": recovered})
+			return
 		case "recover":
 			ok, e := a.store.clearExhausted(b.ID)
 			if e != nil {
