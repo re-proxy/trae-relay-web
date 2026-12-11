@@ -322,3 +322,16 @@ Responses 会话缓存改为按响应 id 保存（不再拼账号 id），多账
 新增 `TestModelProbeFailureLeavesEveryAccountUsable`（两个账号都返回 1005 时，自检失败但两个账号都未被标记、优先级不变）与 `TestBulkRecoveryClearsEveryMark`（批量恢复数量、标记与时间戳清零、重复调用返回 0），并把 `TestModelProbeReportsFailureAndFailsOver` 的断言改为「失败账号不得被标记或冷却」。完整套件 **65 项**，`go test -race ./...`、`gofmt -l .`、`go vet ./...`、`node --check web/app.js` 通过。
 
 未验证边界：模型级额度拒绝与账号级耗尽的差异仍依赖上游 code，无法从单次响应区分；因此自检保持只读，由人工判断是否恢复或停用账号。
+
+## 生成请求设备身份（2026-12-11）
+
+现象：2026-12-08 起上游对 `/api/agent/v3/llm_utils_chat` 返回 `code 4011`（"We're sorry, your requests have exceeded the rate limit."），登录、凭据刷新与模型目录都正常，但所有模型的「测试」全部显示「不可用 · upstream_rate_limited」。社区对照实验（magpie PR #2354、dsh-our-free-model #1174/#1178）指出：客户端发的是 **15 位数字** `x-device-id` 与 **64 位十六进制** `x-machine-id`，而网页登录保存的是 UUID 与 128 位十六进制，上游对后一种形状回 4011；只把对话请求的 `X-Device-Id` 换成由 userId 派生的 15 位数字即可恢复 200。
+
+- 新增 `deviceID15` / `machineID64`：由 `userId`（缺失时用账号 ID）稳定派生 15 位数字与 64 位十六进制；已经是客户端形状的值原样保留。
+- 只在生成请求上覆盖这两个头（`streamOnce`）。登录、凭据刷新与模型目录仍使用注册时的身份：`DeviceProof` 签名绑定 `DeviceInfo`，改登录侧有把登录弄坏的风险，而社区证据显示只改请求头就足够。
+- 设备号与签到身份用不同盐值，避免两条流量共用同一设备身份；账号不需要重新登录。
+- 新增 `TestDeviceID15Shape`、`TestMachineID64Shape`：形状、稳定性、与签到身份不重合、已合规值保留、无 userId 时仍互不相同。
+
+完整套件 **67 项**，`go test ./...`、`gofmt -l .`、`go vet ./...` 与 Linux 交叉构建通过（Go 1.27.5）。
+
+未验证边界：结论来自社区的单账号对照，尚未在真实账号上复现「改头后返回 200」。若部署后仍为 4011，说明命中的是 `llm_utils_chat` 的端点级配额（与设备形状无关的第二层），只能降量等窗口或改走 Remote 通道。`go test -race` 未在本机运行（缺 cgo 工具链），沿用此前 Linux 下的结论。

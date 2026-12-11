@@ -9,6 +9,7 @@ import (
 	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -118,6 +119,57 @@ func (a *App) post(ctx context.Context, host, path string, body any, acc Account
 	}
 	return m, nil
 }
+
+// isDigits reports a plain decimal string.
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isHex(s string) bool {
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') && (r < 'A' || r > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// deviceID15 returns the 15 digit numeric device id the desktop client sends.
+// Web login stores a UUID here, and upstream answers 4011 to that shape while
+// accepting the client shape, so a stable id derived from the user id is sent
+// instead. It stays independent from the check-in id so the two never share a
+// device identity.
+func deviceID15(acc Account) string {
+	if len(acc.DeviceID) == 15 && isDigits(acc.DeviceID) {
+		return acc.DeviceID
+	}
+	seed := acc.UserID
+	if seed == "" {
+		seed = acc.ID
+	}
+	sum := sha256.Sum256([]byte("TraeRelay-request-device:" + seed))
+	v := binary.BigEndian.Uint64(sum[:8])
+	return strconv.FormatUint(100000000000000+v%900000000000000, 10)
+}
+
+// machineID64 keeps the client's 64 hex character machine id shape, derived from
+// the stored value so it stays stable for one account.
+func machineID64(acc Account) string {
+	if len(acc.MachineID) == 64 && isHex(acc.MachineID) {
+		return acc.MachineID
+	}
+	sum := sha256.Sum256([]byte("TraeRelay-request-machine:" + acc.UserID + ":" + acc.MachineID))
+	return hex.EncodeToString(sum[:])
+}
+
 func (a *App) headers(r *http.Request, acc Account, sse bool) {
 	h := r.Header
 	h.Set("Content-Type", "application/json")

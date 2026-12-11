@@ -417,6 +417,12 @@ func (a *App) streamOnce(ctx context.Context, acc Account, host, payload, sessio
 		return result, false, e
 	}
 	a.headers(req, acc, true)
+	// Upstream answers the generation call with a 4011 "rate limit" when the
+	// device identity does not look like the desktop client's, so the chat
+	// request carries the client's shapes. Auth and catalog calls keep the
+	// identity they registered with.
+	req.Header.Set("x-device-id", deviceID15(acc))
+	req.Header.Set("x-machine-id", machineID64(acc))
 	resp, e := a.client.Do(req)
 	if e != nil {
 		return result, false, errors.New("upstream_connection_failed")
