@@ -5,3 +5,4 @@ relay.exe
 *.test
 *.out
 trae-relay-web
+.env.agent-v3.local

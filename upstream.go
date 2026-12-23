@@ -378,6 +378,29 @@ func upstreamCode(e error) int {
 }
 
 func (a *App) runUpstream(ctx context.Context, acc Account, body M, sink func(Event) error) (Result, error) {
+	// Trae CN refuses llm_utils_chat with code 4011 for accounts that still
+	// answer its agent task endpoint. After one such fallback succeeds, prefer
+	// the task for an hour so normal requests do not keep hitting the refused
+	// endpoint. Images stay on the legacy endpoint until upload is ported.
+	if acc.Scope != "saas" && !agentV3HasCurrentImage(body) {
+		if a.agentV3Preferred(acc.ID) {
+			result, emitted, e := a.agentV3Attempt(ctx, acc, body, sink)
+			if e == nil {
+				a.rememberAgentV3(acc.ID)
+				return result, nil
+			}
+			if emitted {
+				return result, e
+			}
+			a.forgetAgentV3(acc.ID)
+			return a.runLLMUpstream(ctx, acc, body, sink, false)
+		}
+		return a.runLLMUpstream(ctx, acc, body, sink, true)
+	}
+	return a.runLLMUpstream(ctx, acc, body, sink, false)
+}
+
+func (a *App) runLLMUpstream(ctx context.Context, acc Account, body M, sink func(Event) error, allowAgentV3Fallback bool) (Result, error) {
 	if acc.Scope == "saas" {
 		body["conversation_id"] = randomID()
 	}
@@ -390,6 +413,19 @@ func (a *App) runUpstream(ctx context.Context, acc Account, body M, sink func(Ev
 		result, emitted, e := a.streamOnce(ctx, acc, host, string(encoded), str(body, "session_id"), sink)
 		if e == nil {
 			return result, nil
+		}
+		// 4011 is both a real throttle and the endpoint-level refusal that the
+		// same account survives on create_agent_task; ask the task once for
+		// this turn before cooling the account and moving on.
+		if !emitted && allowAgentV3Fallback && upstreamCode(e) == 4011 {
+			agentResult, agentEmitted, agentErr := a.streamAgentV3(ctx, acc, body, sink)
+			if agentErr == nil {
+				a.rememberAgentV3(acc.ID)
+				return agentResult, nil
+			}
+			if agentEmitted {
+				return agentResult, agentErr
+			}
 		}
 		var u *UpstreamError
 		// An expired token surfaces either as HTTP 401 or as code 1001 inside an

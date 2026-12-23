@@ -910,7 +910,9 @@ func TestRateLimitSwitchesAccounts(t *testing.T) {
 		t.Fatalf("cooling account still preferred: %v %v", next.ID, e)
 	}
 	a.release(next.ID)
-	if primary.Load() != 1 {
+	// One request to llm_utils_chat plus the same-account create_agent_task
+	// fallback; the pool itself must not pick the cooling account again.
+	if primary.Load() != 2 {
 		t.Fatalf("throttled account retried immediately: %d", primary.Load())
 	}
 }

@@ -69,6 +69,7 @@ type App struct {
 	lastUsed      map[string]time.Time
 	failures      map[string]M
 	cooling       map[string]time.Time
+	agentV3       map[string]time.Time
 	probeGate     chan struct{}
 	cursor        int
 	models        map[string]cachedModels
