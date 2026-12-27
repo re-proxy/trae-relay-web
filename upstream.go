@@ -384,37 +384,40 @@ func (a *App) runUpstream(ctx context.Context, acc Account, body M, sink func(Ev
 	// (llm_utils_chat, then create_agent_task). Images stay on the legacy
 	// endpoint until upload is ported.
 	if acc.Scope != "saas" && !agentV3HasCurrentImage(body) {
-		if a.v5Preferred(acc.ID) {
-			result, emitted, e := a.v5Attempt(ctx, acc, body, sink)
-			if e == nil {
-				a.rememberV5(acc.ID)
-				return result, nil
-			}
-			if emitted {
-				return result, e
-			}
-			log.Printf("v5 attempt failed account=%s model=%s err=%v message=%s", acc.ID, str(body, "config_name"), e, failureText(e))
-			a.forgetV5(acc.ID)
-			return a.runV3Chain(ctx, acc, body, sink)
+		result, emitted, e := a.runV5Turns(ctx, acc, body, sink)
+		if e == nil {
+			a.rememberV5(acc.ID)
+			return result, nil
 		}
-		return a.runV5Chain(ctx, acc, body, sink)
+		if emitted {
+			return result, e
+		}
+		a.forgetV5(acc.ID)
+		return a.runV3Chain(ctx, acc, body, sink)
 	}
 	return a.runLLMUpstream(ctx, acc, body, sink, false)
 }
 
-// runV5Chain asks agent-v5 first. Any failure that emitted nothing falls back
-// to the v3 chain, so a v5 refusal (or a missing key) does not lose the turn.
-func (a *App) runV5Chain(ctx context.Context, acc Account, body M, sink func(Event) error) (Result, error) {
-	result, emitted, e := a.v5Attempt(ctx, acc, body, sink)
-	if e == nil {
-		a.rememberV5(acc.ID)
-		return result, nil
+// runV5Turns asks agent-v5 for this turn under each candidate agent function
+// in order. A failure that emitted nothing moves on to the next, and the last
+// error is returned once all are tried.
+func (a *App) runV5Turns(ctx context.Context, acc Account, body M, sink func(Event) error) (Result, bool, error) {
+	var result Result
+	var lastErr error
+	emitted := false
+	for _, fn := range v5AgentFns(body) {
+		try := make(M, len(body)+1)
+		for k, v := range body {
+			try[k] = v
+		}
+		try["function"] = fn
+		result, emitted, lastErr = a.v5Attempt(ctx, acc, try, sink)
+		if lastErr == nil || emitted {
+			return result, emitted, lastErr
+		}
+		log.Printf("v5 attempt failed account=%s model=%s function=%s err=%v message=%s", acc.ID, str(body, "config_name"), fn, lastErr, failureText(lastErr))
 	}
-	if emitted {
-		return result, e
-	}
-	log.Printf("v5 attempt failed account=%s model=%s err=%v message=%s", acc.ID, str(body, "config_name"), e, failureText(e))
-	return a.runV3Chain(ctx, acc, body, sink)
+	return result, emitted, lastErr
 }
 
 // runV3Chain is the pre-v5 path: llm_utils_chat, and create_agent_task as its

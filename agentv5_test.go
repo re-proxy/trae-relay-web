@@ -174,3 +174,74 @@ func TestV5FailureFallsBackToV3(t *testing.T) {
 		t.Fatal("failed v5 must not be remembered")
 	}
 }
+
+func TestV5ChatV3ToolsAskSoloAgentFirst(t *testing.T) {
+	a := testApp(t)
+	addAccount(t, a, "acc", nil, poolModels("test-model"))
+	var gotFn []string
+	fixtureWith(t, a, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != v5Path {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		body := unsealAgentV3(t, string(raw), r.Header.Get("x-request-pin"), r.Header.Get("x-requested-at"))
+		agent := obj(obj(body["run_context"])["agent"])
+		gotFn = append(gotFn, str(agent, "agent_type"))
+		fmt.Fprint(w, v5Event("tool_call_delta", `{"tool_call_id":"c1","tool_name":"lookup","arguments_delta":"{\"q\":\"x\"}"}`)+
+			v5Event("request_completion", `{"status":"completed","finish_reason":"tool_calls"}`))
+	})
+	req := M{"model": "test-model", "messages": []M{{"role": "user", "content": "look it up"}},
+		"tools":  []M{{"type": "function", "function": M{"name": "lookup", "description": "Lookup", "parameters": M{"type": "object", "properties": M{"q": M{"type": "string"}}}}}},
+		"stream": false}
+	w := request(a, "POST", "/v1/chat/completions", req, a.store.apiKey(), nil)
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	out := v5Body(t, w)
+	choice := obj(list(out["choices"])[0])
+	tools := list(obj(choice["message"])["tool_calls"])
+	if len(tools) != 1 || choice["finish_reason"] != "tool_calls" {
+		t.Fatalf("tool call missing: %v %v", choice, out)
+	}
+	if fn := obj(obj(tools[0])["function"]); fn["name"] != "lookup" || fn["arguments"] != `{"q":"x"}` {
+		t.Fatalf("tool call wrong: %v", fn)
+	}
+	if len(gotFn) == 0 || gotFn[0] != "solo_agent" {
+		t.Fatalf("tool turn did not ask solo_agent first: %v", gotFn)
+	}
+}
+
+func TestV5SoloAgentRefusedUsesModelFunction(t *testing.T) {
+	a := testApp(t)
+	addAccount(t, a, "acc", nil, poolModels("test-model"))
+	var fns []string
+	fixtureWith(t, a, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != v5Path {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		body := unsealAgentV3(t, string(raw), r.Header.Get("x-request-pin"), r.Header.Get("x-requested-at"))
+		fn := str(obj(obj(body["run_context"])["agent"]), "agent_type")
+		fns = append(fns, fn)
+		if fn == "solo_agent" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(500)
+			fmt.Fprint(w, `{"code":5900000,"message":"V5 request failed"}`)
+			return
+		}
+		fmt.Fprint(w, v5Event("output_text_delta", `{"delta":"plain answer"}`)+
+			v5Event("request_completion", `{"status":"completed","finish_reason":"stop"}`))
+	})
+	req := M{"model": "test-model", "messages": []M{{"role": "user", "content": "hi"}},
+		"tools":  []M{{"type": "function", "function": M{"name": "lookup", "description": "Lookup", "parameters": M{"type": "object", "properties": M{"q": M{"type": "string"}}}}}},
+		"stream": false}
+	w := request(a, "POST", "/v1/chat/completions", req, a.store.apiKey(), nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "plain answer") {
+		t.Fatalf("fallback to the model's own function failed: %d %s", w.Code, w.Body.String())
+	}
+	if len(fns) != 2 || fns[0] != "solo_agent" || fns[1] != "chat_v3" {
+		t.Fatalf("agent functions tried: %v", fns)
+	}
+}

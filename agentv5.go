@@ -167,6 +167,23 @@ func (p *v5Prepared) declares(name string) bool {
 	return false
 }
 
+// v5AgentFns lists the agent functions to ask on v5 for this turn. Trae CN's
+// v5 bridges the client's tools only on the solo_agent turn (ToolSearch /
+// DeferExecuteTool); the chat_v3 turn is its read-only Chat Mode and knows no
+// client tools. So a turn that declares tools is asked as solo_agent first,
+// then under the function that listed the model, which v5 takes when it
+// refuses the model as solo_agent.
+func v5AgentFns(chat M) []string {
+	orig := strings.TrimSpace(str(chat, "function"))
+	if orig == "" {
+		orig = "solo_agent"
+	}
+	if len(mapList(chat["tools"])) > 0 && orig != "solo_agent" {
+		return []string{"solo_agent", orig}
+	}
+	return []string{orig}
+}
+
 // v5Prepare fills the client's agent-run template for one chat request.
 func (a *App) v5Prepare(acc Account, chat M) (*v5Prepared, error) {
 	messages := mapList(chat["messages"])
