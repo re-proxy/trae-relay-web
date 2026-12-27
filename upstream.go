@@ -378,26 +378,58 @@ func upstreamCode(e error) int {
 }
 
 func (a *App) runUpstream(ctx context.Context, acc Account, body M, sink func(Event) error) (Result, error) {
-	// Trae CN refuses llm_utils_chat with code 4011 for accounts that still
-	// answer its agent task endpoint. After one such fallback succeeds, prefer
-	// the task for an hour so normal requests do not keep hitting the refused
-	// endpoint. Images stay on the legacy endpoint until upload is ported.
+	// Trae CN's own 3.4.44 client chats on agent-v5; both v3 endpoints answer
+	// 4011 to third-party callers. Ask v5 first, then fall back to the v3 chain
+	// (llm_utils_chat, then create_agent_task). Images stay on the legacy
+	// endpoint until upload is ported.
 	if acc.Scope != "saas" && !agentV3HasCurrentImage(body) {
-		if a.agentV3Preferred(acc.ID) {
-			result, emitted, e := a.agentV3Attempt(ctx, acc, body, sink)
+		if a.v5Preferred(acc.ID) {
+			result, emitted, e := a.v5Attempt(ctx, acc, body, sink)
 			if e == nil {
-				a.rememberAgentV3(acc.ID)
+				a.rememberV5(acc.ID)
 				return result, nil
 			}
 			if emitted {
 				return result, e
 			}
-			a.forgetAgentV3(acc.ID)
-			return a.runLLMUpstream(ctx, acc, body, sink, false)
+			a.forgetV5(acc.ID)
+			return a.runV3Chain(ctx, acc, body, sink)
 		}
-		return a.runLLMUpstream(ctx, acc, body, sink, true)
+		return a.runV5Chain(ctx, acc, body, sink)
 	}
 	return a.runLLMUpstream(ctx, acc, body, sink, false)
+}
+
+// runV5Chain asks agent-v5 first. Any failure that emitted nothing falls back
+// to the v3 chain, so a v5 refusal (or a missing key) does not lose the turn.
+func (a *App) runV5Chain(ctx context.Context, acc Account, body M, sink func(Event) error) (Result, error) {
+	result, emitted, e := a.v5Attempt(ctx, acc, body, sink)
+	if e == nil {
+		a.rememberV5(acc.ID)
+		return result, nil
+	}
+	if emitted {
+		return result, e
+	}
+	return a.runV3Chain(ctx, acc, body, sink)
+}
+
+// runV3Chain is the pre-v5 path: llm_utils_chat, and create_agent_task as its
+// fallback. After one such fallback succeeds, prefer the task for an hour.
+func (a *App) runV3Chain(ctx context.Context, acc Account, body M, sink func(Event) error) (Result, error) {
+	if a.agentV3Preferred(acc.ID) {
+		result, emitted, e := a.agentV3Attempt(ctx, acc, body, sink)
+		if e == nil {
+			a.rememberAgentV3(acc.ID)
+			return result, nil
+		}
+		if emitted {
+			return result, e
+		}
+		a.forgetAgentV3(acc.ID)
+		return a.runLLMUpstream(ctx, acc, body, sink, false)
+	}
+	return a.runLLMUpstream(ctx, acc, body, sink, true)
 }
 
 func (a *App) runLLMUpstream(ctx context.Context, acc Account, body M, sink func(Event) error, allowAgentV3Fallback bool) (Result, error) {

@@ -345,3 +345,16 @@ Responses 会话缓存改为按响应 id 保存（不再拼账号 id），多账
 - 原开发记录报告真实部署验证了文本流式响应与工具调用；公开记录仅保留结论，移除真实部署标识和账号相关数据。此记录不代表脱敏后的构建已重新进行真实账号验证。
 
 未验证边界：图片上传尚未移植，仍走旧通道；长时间行为和所有模型未逐一验证。
+
+## Agent-v5 通道（2026-12-27）
+
+现象：2026-12-26 起 Trae CN 对 v3 的两个端点（`llm_utils_chat` 与 `create_agent_task`）都返回 `4011 access_rejected [U002]`，官方 3.4.44 客户端改走 `POST /api/agent/v5/generate`（magpie 仓库 0.2.97 / 0.2.98 的定位与实现）。本机 5 个账号实测同一表现：余额充足、账号未耗尽，`last_failure` 均为 403 / 4011 / `access_rejected [U002]`。
+
+- 新增 `agentv5.go`：用同一把 `TRAE_AGENT_V3_KEY` 封装客户端 3.4.44 的 agent-run 信封（`v5template.json`，`go:embed` 内嵌，Dockerfile 同步 COPY），请求头为 `3.4.44 / 20261222`；把 v5 的 SSE 事件（`output_text_delta`、`reasoning_delta`、`tool_call_delta`、`context_config`、`history`、`token_usage`、`request_completion`、`error`）翻回原有事件。
+- 工具：客户端声明的工具作为 `client` MCP 的延迟工具发出；模型先 `ToolSearch`，回以客户端工具 schema，再 `DeferExecuteTool`，回包还原为客户端声明的工具调用；续轮带 `context_id` 与 `history_id_list`。120 秒无进展判失败，最多 10 轮。
+- 路由：个人账号（无当前轮图片）先走 v5，成功后该账号一小时内优先 v5；v5 未输出内容即失败时回落到原 v3 链路（`llm_utils_chat` → `create_agent_task`）。带当前轮图片的请求仍只走旧通道。账号池、冷却、探针语义不变。
+- 测试：`TestV5RequestAndStream`（请求封装/版本头/文本流/用量/优先）、`TestV5ToolSearchAndDeferExecute`（ToolSearch → DeferExecuteTool 还原工具调用）、`TestV5FailureFallsBackToV3`（v5 失败回落 v3）；测试夹具 `fixture` 默认对 v5 端点回 404，`fixtureWith` 用于 v5 测试。
+
+完整套件 **75 项**，`go test ./...`、`gofmt -l .`、`go vet ./...` 通过（Go 1.27.5）。
+
+未验证边界：v5 协议来自社区逆向（magpie 0.2.98）与客户端抓包模板，没有在本机真实账号上复现成功；`v5template.json` 是脱敏后的客户端信封，字段随时间可能变化；v5 的图片上传未移植；`go test -race` 本机未运行。

@@ -88,6 +88,8 @@ HTTPS 反向代理部署时，添加 `RELAY_SECURE_COOKIE=true`，代理保留 H
 
 `llm_utils_chat` 仍可能被端点级拒绝（HTTP 403 或流内 4011，`access_rejected [U002]`）。此时个人账号会在尚未输出内容前，用同一账号回退到官方桌面端的主对话端点 `POST /api/agent/v3/create_agent_task`：请求体按客户端格式 AES-256-GCM 加密，工具走 `mcp_tool_list` / `mcp_tool_name`，返回的 `run_mcp` 还原为客户端声明的工具调用。成功后该账号一小时内优先走 agent-v3。带当前轮图片的请求不切换通道（agent-v3 的图片上传尚未移植）。 此备用通道需要部署环境提供 `TRAE_AGENT_V3_KEY`（32 字节十六进制）；不要将真实值写入仓库。未配置或值无效时，不会发送备用通道请求，旧通道仍照常工作。Docker Compose 可通过本地 `.env` 提供该变量。
 
+自 2026-12-26 起，Trae CN 对 `llm_utils_chat` 与 `create_agent_task` 两个 v3 端点都回 `4011 access_rejected [U002]`，官方 3.4.44 客户端改用 `POST /api/agent/v5/generate`。个人账号（无当前轮图片）因此**先走 agent-v5**：请求体沿用同一把 `TRAE_AGENT_V3_KEY` 做 AES-256-GCM 封装，模板来自客户端 3.4.44 的 agent-run 信封（`v5template.json`，随二进制内嵌），版本头为 `3.4.44 / 20261222`。v5 的流式事件（`output_text_delta`、`reasoning_delta`、`tool_call_delta`、`context_config`、`history`、`token_usage`、`request_completion`）在 `agentv5.go` 里翻译成原有事件；客户端声明的工具作为 `client` MCP 服务器的延迟工具随请求发出，模型先 `ToolSearch` 拿 schema、再 `DeferExecuteTool` 调用，回包里的 `run_mcp`/`DeferExecuteTool` 还原为客户端声明的工具调用，续轮带上 `context_id` 与 `history_id_list`。一轮没有进展超过 120 秒按失败处理，最多跟 10 轮。v5 成功后该账号一小时内优先 v5；v5 未输出任何内容就失败时，回落到原来的 v3 链路（`llm_utils_chat` → `create_agent_task`）。带当前轮图片的请求仍只走旧通道（v5 的图片上传未移植）。
+
 IDE 版本头属于上游非公开兼容协议，本项目不自动探测或声称固定值永远有效。遇到模型目录异常时，先检查参考客户端当前版本与构建日期，再更新环境变量。
 
 `state.enc` 包含账号凭据、API Key、模型设置和最近 500 条使用记录，整体采用 AES-256-GCM 加密；每次写入使用新随机 nonce，带版本 AAD，临时文件 fsync 后替换。主密钥来自部署环境，**不要与 volume 备份存放在同一位置**。备份和恢复必须同时保留原主密钥；密钥丢失无法恢复，加密文件损坏或密钥错误会拒绝启动。此版本不提供在线主密钥轮换。

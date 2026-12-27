@@ -70,6 +70,7 @@ type App struct {
 	failures      map[string]M
 	cooling       map[string]time.Time
 	agentV3       map[string]time.Time
+	v5            map[string]time.Time
 	probeGate     chan struct{}
 	cursor        int
 	models        map[string]cachedModels

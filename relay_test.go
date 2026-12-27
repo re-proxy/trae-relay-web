@@ -69,7 +69,22 @@ func testAppConfig(t *testing.T, cfg Config) *App {
 	}
 	return a
 }
+
+// fixture answers the agent-v5 endpoint with 404 unless the test asks for it,
+// so the pre-v5 tests keep seeing the v3 request they describe.
 func fixture(t *testing.T, a *App, h http.HandlerFunc) {
+	t.Helper()
+	fixtureWith(t, a, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == v5Path {
+			http.NotFound(w, r)
+			return
+		}
+		h(w, r)
+	})
+}
+
+// fixtureWith is fixture without the v5 short-circuit: h sees every path.
+func fixtureWith(t *testing.T, a *App, h http.HandlerFunc) {
 	t.Helper()
 	s := httptest.NewServer(h)
 	t.Cleanup(s.Close)

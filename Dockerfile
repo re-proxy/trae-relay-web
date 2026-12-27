@@ -2,6 +2,7 @@ FROM golang:1.25.3-alpine AS build
 WORKDIR /src
 COPY go.mod ./
 COPY *.go ./
+COPY v5template.json ./
 COPY web ./web
 RUN go test ./... && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /relay .
 
