@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -392,6 +393,7 @@ func (a *App) runUpstream(ctx context.Context, acc Account, body M, sink func(Ev
 			if emitted {
 				return result, e
 			}
+			log.Printf("v5 attempt failed account=%s model=%s err=%v", acc.ID, str(body, "config_name"), e)
 			a.forgetV5(acc.ID)
 			return a.runV3Chain(ctx, acc, body, sink)
 		}
@@ -411,6 +413,7 @@ func (a *App) runV5Chain(ctx context.Context, acc Account, body M, sink func(Eve
 	if emitted {
 		return result, e
 	}
+	log.Printf("v5 attempt failed account=%s model=%s err=%v", acc.ID, str(body, "config_name"), e)
 	return a.runV3Chain(ctx, acc, body, sink)
 }
 
