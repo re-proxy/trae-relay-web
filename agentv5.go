@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -677,6 +678,13 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 					real = append(real, c)
 				}
 			}
+		}
+		if len(parsed) > 0 && len(real) == 0 {
+			names := make([]string, 0, len(parsed))
+			for _, c := range parsed {
+				names = append(names, c.name)
+			}
+			log.Printf("v5 round ignored tool calls account=%s function=%s finish=%s names=%s", acc.ID, str(chat, "function"), finish, strings.Join(names, ","))
 		}
 		if finish == "tool_calls" && len(searches) > 0 && len(real) == 0 {
 			// Trae's own discovery step: answer ToolSearch with the client's
