@@ -294,3 +294,48 @@ func TestV5BuiltinToolIsAnsweredAndContinues(t *testing.T) {
 		t.Fatalf("v5 calls = %d", calls.Load())
 	}
 }
+
+func TestV5PromptBudgetDropsOldTurns(t *testing.T) {
+	big := strings.Repeat("x", 500000)
+	tools := []v5Tool{{name: "bash", description: "Run a shell command", schema: `{"type":"object","properties":{"command":{"type":"string"}}}`}}
+	messages := []M{
+		{"role": "system", "content": "system rules stay"},
+		{"role": "user", "content": big},
+		{"role": "user", "content": "latest question"},
+	}
+	prompt := v5FitPrompt(messages, tools)
+	if !strings.Contains(prompt, "system rules stay") || !strings.Contains(prompt, "latest question") {
+		t.Fatalf("kept turns missing: %q", prompt[:200])
+	}
+	if !strings.Contains(prompt, v5Omitted) {
+		t.Fatal("omitted marker missing")
+	}
+	if strings.Contains(prompt, strings.Repeat("x", 2000)) {
+		t.Fatal("old huge turn was not dropped")
+	}
+	if got := v5TokenCount(prompt); got > v5InputTokens {
+		t.Fatalf("prompt still over budget: %d", got)
+	}
+}
+
+func TestV5PromptBudgetKeepsTailOfOneHugeMessage(t *testing.T) {
+	messages := []M{{"role": "user", "content": "HEAD" + strings.Repeat("y", 600000) + "TAIL"}}
+	prompt := v5FitPrompt(messages, nil)
+	if v5TokenCount(prompt) > v5InputTokens {
+		t.Fatalf("prompt over budget: %d", v5TokenCount(prompt))
+	}
+	if !strings.Contains(prompt, "TAIL") || !strings.Contains(prompt, v5CutStart) {
+		t.Fatalf("tail cut wrong: %q", prompt[:120])
+	}
+}
+
+func TestV5ToolRuleAppended(t *testing.T) {
+	tools := []v5Tool{{name: "bash", description: "Run a shell command", schema: `{"type":"object","properties":{"command":{"type":"string"}}}`}}
+	rule := v5ToolRule(tools)
+	if !strings.Contains(rule, "[Tool use in this session]") || !strings.Contains(rule, `ToolSearch({"tool_names":["bash"]})`) || !strings.Contains(rule, `"toolName":"bash"`) {
+		t.Fatalf("tool rule missing its instructions: %q", rule)
+	}
+	if v5ToolRule(nil) != "" {
+		t.Fatal("no tools, no rule")
+	}
+}
