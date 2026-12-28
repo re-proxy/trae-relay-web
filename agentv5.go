@@ -673,6 +673,9 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 				if finish == "" && status == "completed" {
 					finish = "stop"
 				}
+				if status != "completed" || finish == "" {
+					log.Printf("v5 request_completion account=%s model=%s round=%d data=%s", acc.ID, str(chat, "config_name"), round, failureText(errors.New(strings.TrimSpace(data))))
+				}
 				return errStreamDone
 			}
 			return nil
