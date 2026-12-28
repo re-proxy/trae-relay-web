@@ -369,3 +369,16 @@ Responses 会话缓存改为按响应 id 保存（不再拼账号 id），多账
 - 真机（DebCostiae，5 个账号）：`deepseek-v4.1-flash-1214` 带 `bash` 工具非流式/流式均返回 `finish_reason: tool_calls`、`bash {"command":"git log --oneline -5"}`；带工具结果的追问正常续答；`doubao-seed-2.2-turbo` 先调 `ExperienceRecall`，被回“不可用”后续轮返回 `bash {"command":"git status -sb"}`；不带工具仍正常文本回答。
 
 未验证边界：`solo_agent` 拒绝 `chat_v3` 专属模型（500 5900000）时的回落只由夹具覆盖，真机两种 `chat_v3` 模型都被 `solo_agent` 接受；v5 偶发 4011（限流文案）仍按原逻辑切换账号；图片轮次仍走 v3。
+## v5 长上下文：compaction_required 与工具调用协议（2026-12-28）
+
+现象：Hermes 会话（`deepseek-v4.1-flash-1214`）prompt_tokens 达 231,812，`ToolSearch` 之后续轮出问题；用户反馈“一到工具调用就死”，模型回复纯文本、没有 tool call。
+
+- 实测 232k token 的单条消息：第 1 轮 `ToolSearch` 正常，续轮 `request_completion` 的 `status` 是 **`compaction_required`**（带 `compact_history_ids`），随后流结束。旧代码把它当成 `upstream_closed_without_done`，逐号重试后 502 `upstream_request_failed`。
+- 修复 1：`v5FitPrompt`（移植 magpie `fitV5`，CHAR 成本 CJK 0.6 / 其他 0.4，预算 180k token 并扣工具 schema 成本）把扁平化 prompt 压到预算内：保留全部 system 消息与最新若干轮、占位 `[Earlier messages were omitted.]`、单条超大消息保留末尾。232k 的模拟裁剪后变为约 43k，第 1 轮 `ToolSearch`+bash 正常返回 `tool_calls`。
+- 修复 2：`v5ToolRule` 在带工具时于 prompt 末尾追加 `[Tool use in this session]`，要求每次工具调用都走 `ToolSearch` → `DeferExecuteTool`。这是 magpie 对“长历史里模型模仿 `[Assistant called tool ...]` 裸名调用、v5 不发 `tool_call_delta` 结束时只剩文字”的修复。
+- 修复 3：`request_completion.status != completed` 时返回 `upstream_v5_<status>` 错误与说明，不再伪装成流中断。
+- 诊断日志：`chat request model=… stream=… messages=… roles=… tools=… names=…`、`v5 round account=… function=… finish=… parsed=… searches=… real=… names=…`、`v5 request_completion … data=…`、`v5 turn stopped … status=…`。
+- 测试：`TestV5PromptBudgetDropsOldTurns`、`TestV5PromptBudgetKeepsTailOfOneHugeMessage`、`TestV5ToolRuleAppended`。完整套件 **83 项**，`go test ./...`、`gofmt -l .`、`go vet ./...` 通过。
+- 真机（DebCostiae）：约 36 万估算 token（602 条消息）的长对话裁剪到 100,641 token 后，第 1 轮 `echo hello-step1`、第 2 轮 `echo bye-step2` 均返回 `tool_calls`，第 3 轮模型因历史被裁剪而重复第一步（模型行为，非协议错误）。短对话/正常工具循环不受影响。
+
+未验证边界：没有用户 Hermes 完整会话原文，是否能消除具体那次“纯文本无工具调用”需复测；裁剪会丢失较早轮次的上下文，模型可能忘记或重复此前步骤。
