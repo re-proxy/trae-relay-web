@@ -358,3 +358,14 @@ Responses 会话缓存改为按响应 id 保存（不再拼账号 id），多账
 完整套件 **75 项**，`go test ./...`、`gofmt -l .`、`go vet ./...` 通过（Go 1.27.5）。
 
 未验证边界：v5 协议来自社区逆向（magpie 0.2.98）与客户端抓包模板，没有在本机真实账号上复现成功；`v5template.json` 是脱敏后的客户端信封，字段随时间可能变化；v5 的图片上传未移植；`go test -race` 本机未运行。
+## v5 下 chat_v3 模型的工具路由与内置工具（2026-12-28）
+
+现象：v5 上线后，用 `deepseek-v4.1-flash-1214`（`chat_v3` 型）带工具请求时模型自称 Chat Mode（只读），把工具调用直接写成 DeepSeek 的 DSML 文本（`<｜｜DSML｜｜ calls>`），工具完全调不了。
+
+- 原因：v5 只在 `solo_agent` 轮把客户端声明的工具桥成 `ToolSearch` / `DeferExecuteTool`；`chat_v3` 轮是 Trae 的只读 Chat Mode，不认客户端工具。请求里仍带 `mcp_tools`，但该 agent 不使用。
+- 改法：`v5AgentFns` 决定本轮问 v5 用的 agent function——**带工具**且模型的 function 不是 `solo_agent` 时先问 `solo_agent`，再问模型原本的 function（被拒绝时逐个回落）；不带工具仍用原本 function。`runV5Turns` 循环发出，错误都无输出时才回落 v3。
+- 另：`solo_agent` 轮中模型可能调用 Trae 自己的内置工具（`ExperienceRecall` 等），这类不是客户端声明的工具。`streamAgentV5` 现在用同一 `context_id`/`history_id_list` 回一个“此客户端不可用”的 `tool_result` 并续轮（最多 3 次），而不是把整轮丢成空内容。新增 `v5Continue` 复用 ToolSearch 续轮逻辑。
+- 测试：`TestV5ChatV3ToolsAskSoloAgentFirst`、`TestV5SoloAgentRefusedUsesModelFunction`、`TestV5BuiltinToolIsAnsweredAndContinues`。完整套件 **80 项**，`go test ./...`、`gofmt -l .`、`go vet ./...` 通过。
+- 真机（DebCostiae，5 个账号）：`deepseek-v4.1-flash-1214` 带 `bash` 工具非流式/流式均返回 `finish_reason: tool_calls`、`bash {"command":"git log --oneline -5"}`；带工具结果的追问正常续答；`doubao-seed-2.2-turbo` 先调 `ExperienceRecall`，被回“不可用”后续轮返回 `bash {"command":"git status -sb"}`；不带工具仍正常文本回答。
+
+未验证边界：`solo_agent` 拒绝 `chat_v3` 专属模型（500 5900000）时的回落只由夹具覆盖，真机两种 `chat_v3` 模型都被 `solo_agent` 接受；v5 偶发 4011（限流文案）仍按原逻辑切换账号；图片轮次仍走 v3。
