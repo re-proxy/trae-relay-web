@@ -412,10 +412,13 @@ func (a *App) runV5Turns(ctx context.Context, acc Account, body M, sink func(Eve
 		}
 		try["function"] = fn
 		result, emitted, lastErr = a.v5Attempt(ctx, acc, try, sink)
-		if lastErr == nil || emitted {
+		if lastErr == nil {
 			return result, emitted, lastErr
 		}
-		log.Printf("v5 attempt failed account=%s model=%s function=%s err=%v message=%s", acc.ID, str(body, "config_name"), fn, lastErr, failureText(lastErr))
+		log.Printf("v5 attempt failed account=%s model=%s function=%s emitted=%t err=%v message=%s", acc.ID, str(body, "config_name"), fn, emitted, lastErr, failureText(lastErr))
+		if emitted {
+			return result, emitted, lastErr
+		}
 	}
 	return result, emitted, lastErr
 }

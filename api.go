@@ -19,6 +19,33 @@ type ToolSpec struct {
 	Custom          bool
 }
 
+// requestSummary is a compact, content-free description of a chat request for
+// the log: how many messages and tools, the role sequence of the last turns
+// and the tool names the client declared.
+func requestSummary(messages []M, tools []M) string {
+	roles := make([]string, 0, len(messages))
+	for _, m := range messages {
+		r := str(m, "role")
+		if len(list(m["tool_calls"])) > 0 {
+			r += "+tc"
+		}
+		if r == "" {
+			r = "?"
+		}
+		roles = append(roles, r)
+	}
+	if len(roles) > 14 {
+		roles = append([]string{"..."}, roles[len(roles)-14:]...)
+	}
+	names := make([]string, 0, len(tools))
+	for _, t := range tools {
+		if n := str(obj(t["function"]), "name"); n != "" {
+			names = append(names, n)
+		}
+	}
+	return fmt.Sprintf("messages=%d roles=%s tools=%d names=%s", len(messages), strings.Join(roles, ","), len(tools), strings.Join(names, ","))
+}
+
 func toolName(name, ns string) string {
 	clean := func(s string) string {
 		out := ""
@@ -707,6 +734,7 @@ func (a *App) chat(w http.ResponseWriter, r *http.Request, responses bool) {
 		}
 	}
 	stream := boolean(body, "stream", false)
+	log.Printf("chat request model=%s stream=%t %s", requested, stream, requestSummary(messages, tools))
 	started := time.Now()
 	tried := map[string]bool{}
 	var (

@@ -534,6 +534,7 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 	defer cancel()
 	roundResp, e := a.v5Send(roundCtx, acc, prep.body)
 	if e != nil {
+		log.Printf("v5 send failed account=%s model=%s err=%v", acc.ID, str(chat, "config_name"), e)
 		return result, false, errors.New("upstream_connection_failed")
 	}
 	emitted := false
@@ -542,6 +543,7 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 	for round := 0; round < v5MaxRounds; round++ {
 		if roundResp.StatusCode != 200 {
 			err := upstreamResponseError(roundResp)
+			log.Printf("v5 http error account=%s model=%s round=%d status=%d err=%v message=%s", acc.ID, str(chat, "config_name"), round, roundResp.StatusCode, err, failureText(err))
 			roundResp.Body.Close()
 			return result, emitted, err
 		}
@@ -702,17 +704,18 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 				}
 			}
 		}
-		if len(parsed) > 0 && len(real) == 0 {
+		if len(prep.tools) > 0 {
 			names := make([]string, 0, len(parsed))
 			for _, c := range parsed {
 				names = append(names, c.name)
 			}
-			log.Printf("v5 round ignored tool calls account=%s function=%s finish=%s names=%s", acc.ID, str(chat, "function"), finish, strings.Join(names, ","))
+			log.Printf("v5 round account=%s model=%s function=%s finish=%s parsed=%d searches=%d real=%d names=%s", acc.ID, str(chat, "config_name"), str(chat, "function"), finish, len(parsed), len(searches), len(real), strings.Join(names, ","))
 		}
 		if len(searches) > 0 && len(real) == 0 {
 			// Trae's own discovery step: answer ToolSearch with the client's
 			// schemas and ask the next round with the result.
 			if state.ctx == "" {
+				log.Printf("v5 no context account=%s model=%s round=%d", acc.ID, str(chat, "config_name"), round)
 				return result, emitted, errors.New("upstream_v5_no_context")
 			}
 			results := []M{}
@@ -728,6 +731,7 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 			}
 			next, err := a.v5Continue(roundCtx, acc, prep, state, results)
 			if err != nil {
+				log.Printf("v5 continue failed account=%s model=%s round=%d err=%v", acc.ID, str(chat, "config_name"), round, err)
 				return result, emitted, errors.New("upstream_connection_failed")
 			}
 			roundResp = next
@@ -739,6 +743,7 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 			// go on with the tools the client did declare, instead of ending
 			// with an empty answer.
 			if state.ctx == "" {
+				log.Printf("v5 no context account=%s model=%s round=%d", acc.ID, str(chat, "config_name"), round)
 				return result, emitted, errors.New("upstream_v5_no_context")
 			}
 			results := []M{}
@@ -759,6 +764,7 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 			}
 			next, err := a.v5Continue(roundCtx, acc, prep, state, results)
 			if err != nil {
+				log.Printf("v5 continue failed account=%s model=%s round=%d err=%v", acc.ID, str(chat, "config_name"), round, err)
 				return result, emitted, errors.New("upstream_connection_failed")
 			}
 			roundResp = next
