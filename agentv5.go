@@ -556,6 +556,7 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 		byKey := map[string]*v5Call{}
 		finish, status := "", "completed"
 		roundUsage := []M{}
+		seenEvents := map[string]int{}
 		reader := bufio.NewReader(roundResp.Body)
 		if head, err := reader.Peek(1); err == nil && head[0] == '{' {
 			raw, _ := io.ReadAll(io.LimitReader(reader, 4096))
@@ -566,6 +567,7 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 					return result, emitted, &UpstreamError{Status: 200, Code: code, Message: errorMessage(body)}
 				}
 			}
+			log.Printf("v5 json reply account=%s model=%s round=%d body=%s", acc.ID, str(chat, "config_name"), round, failureText(errors.New(strings.TrimSpace(string(raw)))))
 			roundResp.Body.Close()
 			return result, emitted, errors.New("upstream_closed_without_done")
 		}
@@ -584,6 +586,10 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 			if ev == "" {
 				ev = strings.ToLower(str(m, "type"))
 			}
+			if ev == "" {
+				ev = "(none)"
+			}
+			seenEvents[ev]++
 			if v5ProgressEvents[ev] {
 				timer.Reset(v5Stall)
 			}
@@ -680,6 +686,7 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 			return result, emitted, e
 		}
 		if finish == "" {
+			log.Printf("v5 round without completion account=%s model=%s round=%d ctx=%t span_events=%v", acc.ID, str(chat, "config_name"), round, state.ctx != "", seenEvents)
 			return result, emitted, errors.New("upstream_closed_without_done")
 		}
 		usages = append(usages, roundUsage...)
