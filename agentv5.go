@@ -307,6 +307,29 @@ func (a *App) v5Send(ctx context.Context, acc Account, payload M) (*http.Respons
 	return a.client.Do(req)
 }
 
+// v5Continue asks the next round of the same v5 turn with the results of the
+// tools the turn asked for (ToolSearch or a builtin this client refused).
+func (a *App) v5Continue(ctx context.Context, acc Account, prep *v5Prepared, state *v5TurnState, results []M) (*http.Response, error) {
+	hist := make([]any, 0, len(state.hist))
+	for _, h := range state.hist {
+		hist = append(hist, h)
+	}
+	payload := M{
+		"context_id":                       state.ctx,
+		"history_id_list":                  hist,
+		"input":                            M{"tool_results": M{"results": results, "materials": M{"goal": M{"reason": 4}, "session_initial_items": nil}}},
+		"turn_context":                     prep.body["turn_context"],
+		"options":                          prep.body["options"],
+		"render_state":                     prep.body["render_state"],
+		"turn":                             prep.body["turn"],
+		"biz_context":                      prep.body["biz_context"],
+		"compaction_capabilities":          prep.body["compaction_capabilities"],
+		"output_length_recovery_supported": true,
+		"trustlayer_context":               M{},
+	}
+	return a.v5Send(ctx, acc, payload)
+}
+
 type v5Call struct {
 	id, name, target string
 	pieces           []string
@@ -686,7 +709,7 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 			}
 			log.Printf("v5 round ignored tool calls account=%s function=%s finish=%s names=%s", acc.ID, str(chat, "function"), finish, strings.Join(names, ","))
 		}
-		if finish == "tool_calls" && len(searches) > 0 && len(real) == 0 {
+		if len(searches) > 0 && len(real) == 0 {
 			// Trae's own discovery step: answer ToolSearch with the client's
 			// schemas and ask the next round with the result.
 			if state.ctx == "" {
@@ -703,36 +726,43 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 					"content": v5ToolSearchText(v5SearchNames(mergeV5Args(c.pieces)), prep.tools), "is_truncated": false,
 				})
 			}
-			hist := make([]any, 0, len(state.hist))
-			for _, h := range state.hist {
-				hist = append(hist, h)
-			}
-			payload := M{
-				"context_id":                       state.ctx,
-				"history_id_list":                  hist,
-				"input":                            M{"tool_results": M{"results": results, "materials": M{"goal": M{"reason": 4}, "session_initial_items": nil}}},
-				"turn_context":                     prep.body["turn_context"],
-				"options":                          prep.body["options"],
-				"render_state":                     prep.body["render_state"],
-				"turn":                             prep.body["turn"],
-				"biz_context":                      prep.body["biz_context"],
-				"compaction_capabilities":          prep.body["compaction_capabilities"],
-				"output_length_recovery_supported": true,
-				"trustlayer_context":               M{},
-			}
-			next, err := a.v5Send(roundCtx, acc, payload)
+			next, err := a.v5Continue(roundCtx, acc, prep, state, results)
 			if err != nil {
 				return result, emitted, errors.New("upstream_connection_failed")
 			}
 			roundResp = next
 			continue
 		}
-		if finish == "tool_calls" && len(parsed) > 0 && len(real) == 0 {
-			names := make([]string, 0, len(parsed))
-			for _, c := range parsed {
-				names = append(names, c.name)
+		if len(parsed) > 0 && len(real) == 0 {
+			// A tool Trae's agent offers itself (ExperienceRecall, memory
+			// lookup…): this client cannot run it. Tell the turn so and let it
+			// go on with the tools the client did declare, instead of ending
+			// with an empty answer.
+			if state.ctx == "" {
+				return result, emitted, errors.New("upstream_v5_no_context")
 			}
-			return result, emitted, errors.New("upstream_v5_undeclared_tool:" + strings.Join(names, ","))
+			results := []M{}
+			for _, c := range parsed {
+				id := c.id
+				if id == "" {
+					id = "call_" + randomHex(8)
+				}
+				results = append(results, M{
+					"tool_call_id": id, "tool_name": c.name, "status": "success",
+					"content":      "The tool " + c.name + " is not available in this client. Continue with the tools provided in this conversation only.",
+					"is_truncated": false,
+				})
+			}
+			state.builtinRefused++
+			if state.builtinRefused > 3 {
+				return result, emitted, errors.New("upstream_v5_builtin_tool_loop")
+			}
+			next, err := a.v5Continue(roundCtx, acc, prep, state, results)
+			if err != nil {
+				return result, emitted, errors.New("upstream_connection_failed")
+			}
+			roundResp = next
+			continue
 		}
 		if len(real) > 0 {
 			for _, c := range real {
@@ -815,8 +845,9 @@ func (a *App) streamAgentV5(ctx context.Context, acc Account, chat M, sink func(
 }
 
 type v5TurnState struct {
-	ctx  string
-	hist []string
+	ctx            string
+	hist           []string
+	builtinRefused int
 }
 
 func (a *App) v5Preferred(id string) bool {

@@ -245,3 +245,52 @@ func TestV5SoloAgentRefusedUsesModelFunction(t *testing.T) {
 		t.Fatalf("agent functions tried: %v", fns)
 	}
 }
+
+func TestV5BuiltinToolIsAnsweredAndContinues(t *testing.T) {
+	a := testApp(t)
+	addAccount(t, a, "acc", nil, poolModels("test-model"))
+	var calls atomic.Int32
+	fixtureWith(t, a, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != v5Path {
+			http.NotFound(w, r)
+			return
+		}
+		n := calls.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		body := unsealAgentV3(t, string(raw), r.Header.Get("x-request-pin"), r.Header.Get("x-requested-at"))
+		if n == 1 {
+			fmt.Fprint(w, v5Event("context_config", `{"context_id":"ctx1"}`)+
+				v5Event("tool_call_delta", `{"tool_call_id":"b1","tool_name":"ExperienceRecall","arguments_delta":"{}"}`)+
+				v5Event("request_completion", `{"status":"completed","finish_reason":"stop"}`))
+			return
+		}
+		if str(body, "context_id") != "ctx1" {
+			t.Errorf("continuation lost context: %v", body["context_id"])
+		}
+		results := list(obj(obj(body["input"])["tool_results"])["results"])
+		if len(results) != 1 || str(obj(results[0]), "tool_name") != "ExperienceRecall" || !strings.Contains(str(obj(results[0]), "content"), "not available") {
+			t.Errorf("builtin tool result wrong: %v", results)
+		}
+		fmt.Fprint(w, v5Event("tool_call_delta", `{"tool_call_id":"c1","tool_name":"lookup","arguments_delta":"{\"q\":\"x\"}"}`)+
+			v5Event("request_completion", `{"status":"completed","finish_reason":"tool_calls"}`))
+	})
+	req := M{"model": "test-model", "messages": []M{{"role": "user", "content": "look it up"}},
+		"tools":  []M{{"type": "function", "function": M{"name": "lookup", "description": "Lookup", "parameters": M{"type": "object", "properties": M{"q": M{"type": "string"}}}}}},
+		"stream": false}
+	w := request(a, "POST", "/v1/chat/completions", req, a.store.apiKey(), nil)
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body.String())
+	}
+	out := v5Body(t, w)
+	choice := obj(list(out["choices"])[0])
+	tools := list(obj(choice["message"])["tool_calls"])
+	if len(tools) != 1 || choice["finish_reason"] != "tool_calls" {
+		t.Fatalf("tool call missing after builtin round: %v", out)
+	}
+	if fn := obj(obj(tools[0])["function"]); fn["name"] != "lookup" || fn["arguments"] != `{"q":"x"}` {
+		t.Fatalf("tool call wrong: %v", fn)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("v5 calls = %d", calls.Load())
+	}
+}
